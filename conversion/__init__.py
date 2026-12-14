@@ -336,6 +336,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "SmolLM3ForCausalLM": "llama",
     "SopranoTextModel": "soprano",
     "Spark2_5ForCausalLM": "spark2_5",
+    "Spark3ForCausalLM": "spark3",
     "SparkX25DSparkDraftModel": "spark2_5",
     "SolarOpenForCausalLM": "glm",
     "StableLMEpochForCausalLM": "stablelm",
