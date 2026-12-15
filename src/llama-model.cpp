@@ -409,6 +409,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_step35(params);
         case LLM_ARCH_SPARK2_5:
             return new llama_model_spark2_5(params);
+        case LLM_ARCH_SPARK3:
+            return new llama_model_spark3(params);
         case LLM_ARCH_K2_HORIZON:
             return new llama_model_k2_horizon(params);
         case LLM_ARCH_KOLIBRI1:
@@ -3308,6 +3310,30 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             nullptr);
                 }
             } break;
+        case LLM_ARCH_SPARK3:
+            {
+                const auto reuse = [&](int32_t il) -> int32_t {
+                    return hparams.has_kv(il) ? -1 : (int32_t) hparams.kv_source(il);
+                };
+                if (hparams.indexer_kpool) {
+                    if (!cparams.kv_unified && cparams.n_seq_max > 1) {
+                        throw std::runtime_error("Spark3 QSA requires unified KV for multiple sequences");
+                    }
+                    if (ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v)) {
+                        throw std::runtime_error("Spark3 QSA requires non-quantized KV caches");
+                    }
+                    const auto indexer = [&](int32_t il) { return !hparams.is_swa(il) && hparams.has_kv(il); };
+                    res = new llama_kv_cache_dsa_iswa(
+                            *this, params.no_alloc, params.type_k, params.type_v, !cparams.flash_attn,
+                            cparams.offload_kqv, params.swa_full, cparams.kv_unified, cparams.n_ctx_seq,
+                            cparams.n_seq_max, cparams.n_ubatch, nullptr, indexer, reuse);
+                } else {
+                    res = new llama_kv_cache_iswa(
+                            *this, params.no_alloc, params.type_k, params.type_v, !cparams.flash_attn,
+                            cparams.offload_kqv, params.swa_full, cparams.kv_unified, cparams.n_ctx_seq,
+                            cparams.n_seq_max, cparams.n_ubatch, nullptr, nullptr, reuse, nullptr);
+                }
+            } break;
         case LLM_ARCH_DOTS3NOTE:
         case LLM_ARCH_HY_V4_FLASH:
             {
@@ -4019,6 +4045,9 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_DOMYN_EDGE:
         case LLM_ARCH_COHERE_ASR_V2:
             return LLAMA_ROPE_TYPE_NEOX;
+
+        case LLM_ARCH_SPARK3:
+            return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_NEOX;
 
         case LLM_ARCH_DFLASH:
             // drafts for M-RoPE targets carry rope sections and follow the target's temporal dim

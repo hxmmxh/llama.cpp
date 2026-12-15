@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -322,7 +323,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     uint32_t n_head  = 2;
     uint32_t n_ff    = 384;
     uint32_t n_layer = 2;
-    if (arch == LLM_ARCH_LLAMA4) {
+    if (arch == LLM_ARCH_SPARK3) {
+        n_layer = 4;
+    } else if (arch == LLM_ARCH_LLAMA4) {
         n_layer = 4; // hparams.n_no_rope_layer_step is hard-coded to 4
     } else if (arch == LLM_ARCH_MAION_CODER) {
         n_head = 4;
@@ -560,7 +563,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_RELATIVE_BUCKETS_COUNT, uint32_t(8));
     ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW,         n_ctx/8);
 
-    if (arch == LLM_ARCH_MAION_CODER) {
+    if (arch == LLM_ARCH_SPARK3) {
+        ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 0, 1, 0});
+        ms.add_kv(LLM_KV_ATTENTION_KV_SOURCE_MAP, std::vector<uint32_t>{0, 1, 2, 1});
+    } else if (arch == LLM_ARCH_MAION_CODER) {
         ms.add_kv(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, std::vector<uint32_t>{1, 1, 0, 0});
     } else if (arch == LLM_ARCH_GEMMA4) {
         ms.add_kv(LLM_KV_EMBEDDING_LENGTH_PER_LAYER,      n_embd/2);
@@ -658,7 +664,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     }
 
     // minimax-m3 keeps one indexer head per GQA head; the rest use a fixed 64 to match the fused
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,   arch == LLM_ARCH_MINIMAX_M3 ? n_head : uint32_t(64));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,   (arch == LLM_ARCH_MINIMAX_M3 || arch == LLM_ARCH_SPARK3) ? n_head : uint32_t(64));
     // qwen4exp ropes indexer keys with the main rotary width, so its head can't be < n_rot
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,
               arch == LLM_ARCH_QWEN4EXP ? n_embd_head : uint32_t(128));
@@ -674,7 +680,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, uint32_t(1));
     // mrope sections count rope pairs; Ling 3.0 VL files carry [t, h, w] sections
     // summing to n_rot / 2 (n_rot is 64 in this fixture)
-    if (arch == LLM_ARCH_BAILINGMOE3) {
+    if (arch == LLM_ARCH_SPARK3) {
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT, uint32_t(32));
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_COUNT_SWA, n_embd_head);
+        ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<int32_t>{6, 5, 5, 0});
+    } else if (arch == LLM_ARCH_BAILINGMOE3) {
         ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({8, 12, 12, 0}));
     } else if (arch == LLM_ARCH_HY_V4_FLASH) {
         // the published files carry the VL sections, so the text model runs the M-RoPE path
@@ -1146,6 +1156,45 @@ static int32_t get_logits_mixed(
         }
     }
     return 0;
+}
+
+// The Spark3 fixture uses four tokens per block and a budget of two complete blocks.
+static void test_spark3_qsa_selection(llama_model * model, const std::vector<llama_token> & tokens) {
+    uint32_t checked = 0;
+    auto params = llama_context_default_params();
+    params.n_ctx = 256;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    params.cb_eval_user_data = &checked;
+    params.cb_eval = [](ggml_tensor * t, bool ask, void * data) {
+        if (strcmp(t->name, "kq_mask_qsa-1") && strcmp(t->name, "kq_mask_qsa-3")) {
+            return false;
+        }
+        if (ask) {
+            return true;
+        }
+        auto * scores = t->src[2];
+        std::vector<float> score(ggml_nelements(scores)), mask(ggml_nelements(t));
+        ggml_backend_tensor_get(scores, score.data(), 0, ggml_nbytes(scores));
+        ggml_backend_tensor_get(t, mask.data(), 0, ggml_nbytes(t));
+        for (int64_t q = 0; q < t->ne[1]; ++q) {
+            const auto * row = score.data() + q * scores->ne[0];
+            std::vector<int> blocks((q + 1) / 4);
+            std::iota(blocks.begin(), blocks.end(), 0);
+            std::stable_sort(blocks.begin(), blocks.end(), [&](int a, int b) { return row[a] > row[b]; });
+            blocks.resize(std::min<size_t>(2, blocks.size()));
+            for (int64_t cell = 0; cell < t->ne[0]; ++cell) {
+                const bool picked = std::find(blocks.begin(), blocks.end(), cell / 4) != blocks.end();
+                const bool tail = cell / 4 == (q + 1) / 4 && cell <= q;
+                GGML_ASSERT(mask[q * t->ne[0] + cell] == (picked || tail ? 0.0f : -INFINITY));
+            }
+        }
+        ++*static_cast<uint32_t *>(data);
+        return true;
+    };
+    llama_context_ptr ctx(llama_init_from_model(model, params));
+    GGML_ASSERT(ctx);
+    get_logits(model, ctx.get(), std::vector<llama_token>(tokens.begin(), tokens.begin() + 19));
+    GGML_ASSERT(checked == 2);
 }
 
 static bool check_causal_attn_toggle(
@@ -1649,6 +1698,14 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         test_executed = true;
                         model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
                         logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
+                        if (arch == LLM_ARCH_SPARK3) {
+                            // Near-tied scores can reorder across backends. Check sparse selection
+                            // against each device's own scores, separately from the full-budget logits.
+                            auto sparse = get_gguf_ctx(arch, false);
+                            gguf_set_val_u32(sparse.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8);
+                            auto model = get_model(sparse.get(), nullptr, seed, stdev, dc.devs, dc.split_mode);
+                            test_spark3_qsa_selection(model.get(), tokens);
+                        }
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
                         status_nmse = "\033[1;32mOK\033[0m";
