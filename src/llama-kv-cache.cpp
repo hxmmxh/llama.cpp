@@ -3165,7 +3165,21 @@ llama_kv_cache_context::llama_kv_cache_context(
         std::vector<llama_ubatch> ubatches) : status(LLAMA_MEMORY_STATUS_SUCCESS), kv(kv), sinfos(std::move(sinfos)), ubatches(std::move(ubatches)) {
 }
 
-llama_kv_cache_context::~llama_kv_cache_context() = default;
+llama_kv_cache_context::~llama_kv_cache_context() {
+    if (keep_seq >= 0) {
+        // Earlier layers can still need the prefix until the last ubatch.
+        const llama_pos end = i_cur == ubatches.size() ? keep_from : -1;
+        if (end != 0) {
+            kv->seq_rm(keep_seq, 0, end);
+        }
+    }
+}
+
+void llama_kv_cache_context::set_seq_keep_from(llama_seq_id seq_id, llama_pos p0) const {
+    GGML_ASSERT(i_cur == 0 && !ubatches.empty() && keep_seq < 0 && seq_id >= 0 && p0 >= 0);
+    keep_seq  = seq_id;
+    keep_from = p0;
+}
 
 bool llama_kv_cache_context::next() {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);

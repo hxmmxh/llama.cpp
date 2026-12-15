@@ -429,6 +429,13 @@ public:
     // llama_kv_cache_context specific API
     //
 
+    const llama_kv_cells & get_cells(llama_seq_id seq_id) const { return kv->get_cells(seq_id); }
+    const std::vector<llama_ubatch> & get_ubatches() const { return ubatches; }
+
+    // For a new sequence, keep [p0, end) on completion or discard it on abort.
+    void set_seq_keep_from(llama_seq_id seq_id, llama_pos p0) const;
+    llama_pos get_seq_keep_from(llama_seq_id seq_id) const { return seq_id == keep_seq ? keep_from : -1; }
+
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
 
@@ -490,6 +497,9 @@ private:
     //
     // batch processing context
     //
+
+    mutable llama_seq_id keep_seq  = -1;
+    mutable llama_pos    keep_from = -1;
 
     // the index of the cur ubatch to process
     size_t i_cur = 0;

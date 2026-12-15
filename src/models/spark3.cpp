@@ -1,10 +1,13 @@
 #include "models.h"
 #include "llama-kv-cache-dsa-iswa.h"
 #include "llama-kv-cache-dsa.h"
+#include "llama-kv-cache-iswa.h"
+#include "llama-impl.h"
 #include "llama-kv-cache.h"
 
 #include <algorithm>
 #include <limits>
+#include <stdexcept>
 
 void llama_model_spark3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -127,6 +130,102 @@ std::unique_ptr<llm_graph_context> llama_model_spark3::build_arch_graph(const ll
 
 namespace {
 
+struct spark3_tail : llm_graph_input_i {
+    const llama_kv_cache_context * swa;
+    llama_pos start = -1;
+    llm_attn_mask mask = {};
+
+    // Only a fresh, contiguous text prompt can skip the prefix. Check the
+    // entire batch before the first early exit, including later ubatches.
+    llama_pos tail_start(const llm_graph_params & params) const {
+        const auto & u = params.ubatch;
+        const auto & cp = params.cparams;
+        if (u.n_tokens_remaining < 0 || !u.data || u.data->batch_idxs.empty() || cp.n_seq_max != 1) {
+            return -1;
+        }
+        if (u.data->batch_idxs.front() != 0) {
+            return swa->get_seq_keep_from(0);
+        }
+        const llama_pos start = int32_t(u.n_tokens) + u.n_tokens_remaining - 1 - int32_t(params.model->hparams.n_swa);
+        if (start <= 0 || u.pos[0] != 0 || !cp.causal_attn || cp.training || cp.cb_eval || cp.embeddings ||
+            cp.embeddings_nextn || cp.embeddings_layer_inp_dev || cp.ctx_type != LLAMA_CONTEXT_TYPE_DEFAULT ||
+            std::any_of(cp.embeddings_layer_inp.begin(), cp.embeddings_layer_inp.end(), [](bool e) { return e; })) {
+            return -1;
+        }
+        llama_pos pos = 0;
+        for (const auto & part : swa->get_ubatches()) {
+            if (!part.token || part.embd || part.embd_state || part.embd_row || part.attn_scope ||
+                !part.data || !part.data->embd_state_row.empty()) {
+                return -1;
+            }
+            for (uint32_t i = 0; i < part.n_tokens; ++i) {
+                if (part.pos[i] != pos++ || part.n_seq_id[i] != 1 || part.seq_id[i][0] != 0) {
+                    return -1;
+                }
+            }
+        }
+        return start;
+    }
+
+    // The cache already includes the current ubatch. Check every required
+    // position, including on graph reuse after a rollback or state restore.
+    bool valid_history(const llm_graph_params & params) const {
+        const auto & u = params.ubatch;
+        if (!u.data || u.data->batch_idxs.empty() || u.data->batch_idxs.front() != 0 ||
+            params.cparams.n_seq_max != 1 || !u.token || u.embd || u.seq_id[0][0] != 0) {
+            return true;
+        }
+        if (u.pos[0] == 0) {
+            // After a deep rollback SWA can be empty while full KV still
+            // holds a prefix. Automatic positions then restart at zero.
+            const auto * full = params.model->hparams.indexer_kpool ?
+                static_cast<const llama_kv_cache_dsa_iswa_context *>(params.mctx)->get_dsa()->get_mla() :
+                static_cast<const llama_kv_cache_iswa_context *>(params.mctx)->get_base();
+            return full->get_cells(0).seq_n_cells(0) == u.n_tokens;
+        }
+        const auto & positions = swa->get_cells(0).seq_pos_get(0);
+        const llama_pos first = std::max(0, u.pos[0] - int32_t(params.model->hparams.n_swa) + 1);
+        auto it = positions.lower_bound({ first, 0 });
+        for (llama_pos pos = first; pos < u.pos[0]; ++pos, ++it) {
+            if (it == positions.end() || it->first != pos) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void set_input(const llama_ubatch * batch) override {
+        if (start < 0 || !mask.raw || !mask.raw->buffer) {
+            return;
+        }
+        swa->set_input_attn_mask(mask, batch, true);
+        const auto truncate = [&](auto * data, auto drop) {
+            for (const auto & cell : swa->get_cells(0).seq_pos_get(0)) {
+                if (cell.first >= start) {
+                    break;
+                }
+                for (uint32_t i = 0; i < batch->n_tokens; ++i) {
+                    if (batch->pos[i] >= start) {
+                        data[size_t(i)*mask.n_kv + cell.second] = drop;
+                    }
+                }
+            }
+        };
+        if (mask.raw->type == GGML_TYPE_F16) {
+            truncate(static_cast<ggml_fp16_t *>(mask.raw->data), ggml_fp32_to_fp16(-INFINITY));
+        } else {
+            truncate(static_cast<float *>(mask.raw->data), -INFINITY);
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        swa = params.model->hparams.indexer_kpool ?
+            static_cast<const llama_kv_cache_dsa_iswa_context *>(params.mctx)->get_swa() :
+            static_cast<const llama_kv_cache_iswa_context *>(params.mctx)->get_swa();
+        return start < 0 && tail_start(params) < 0 && valid_history(params);
+    }
+};
+
 // The DSA+SWA cache provides three contexts. Spark3 stores independent K and V in
 // both attention contexts, whereas the standard DSA graph input assumes K-only MLA.
 struct spark3_input : llm_graph_input_i {
@@ -180,7 +279,7 @@ struct spark3_input : llm_graph_input_i {
         full.set_input(batch);
         swa.set_input(batch);
         index->set_input_k_idxs(index_idxs, batch);
-        if (!members) {
+        if (!members || !members->buffer) {
             return;
         }
 
@@ -247,7 +346,21 @@ ggml_tensor * spark3_top_blocks(ggml_context * ctx, ggml_tensor * score, int64_t
 llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     auto * inp = build_inp_embd(model.tok_embd);
     auto * pos = build_inp_pos();
-    auto * out_ids = build_inp_out_ids();
+    const int source = hparams.kv_source(n_layer - 1);
+    int last_kv = source;
+    bool shared = source < n_layer - 1;
+    for (int il = source + 1; il < n_layer; ++il) {
+        if (hparams.is_swa(il)) {
+            last_kv = il;
+        } else if (hparams.kv_source(il) != uint32_t(source)) {
+            shared = false;
+        }
+    }
+    const bool kv_only = shared && last_kv > source && !params.n_outputs && !cparams.embeddings &&
+        !cparams.embeddings_nextn && !cparams.training && !cparams.cb_eval && !cparams.embeddings_layer_inp_dev &&
+        std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool v) { return v; });
+    int stop = kv_only ? last_kv : -1;
+    auto * out_ids = stop < 0 ? build_inp_out_ids() : nullptr;
     auto * dense = hparams.indexer_kpool ? nullptr : build_attn_inp_kv_iswa();
     spark3_input * qsa = nullptr;
     std::vector<ggml_tensor *> pooled(n_layer);
@@ -256,6 +369,41 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                 static_cast<const llama_kv_cache_dsa_iswa_context *>(mctx));
         qsa = input.get();
         res->add_input(std::move(input));
+    }
+
+    llm_attn_mask late;
+    if (shared && last_kv > source) {
+        auto tail = std::make_unique<spark3_tail>();
+        tail->swa = dense ? dense->mctx->get_swa() : qsa->swa.mctx;
+        if (!tail->valid_history(params)) {
+            throw std::runtime_error("Spark3: incomplete SWA history, clear the sequence and replay the prompt");
+        }
+        tail->start = tail->tail_start(params);
+        if (tail->start >= 0 && ubatch.pos[0] == 0) {
+            // Keep the prefix for early SWA layers until the batch finishes.
+            // On abort, discard the incomplete sequence in all three caches.
+            tail->swa->set_seq_keep_from(0, tail->start);
+            if (dense) {
+                dense->mctx->get_base()->set_seq_keep_from(0, 0);
+            } else {
+                qsa->full.mctx->set_seq_keep_from(0, 0);
+                qsa->index->set_seq_keep_from(0, 0);
+            }
+        }
+        if (tail->start >= 0 && kv_only && ubatch.n_tokens_remaining > int32_t(hparams.n_swa)) {
+            stop = source;
+            LLAMA_LOG_DEBUG("spark3: CED early exit layer=%d remaining=%d\n", stop, ubatch.n_tokens_remaining);
+        }
+        if ((tail->start >= 0 && stop != source) || (ubatch.data && ubatch.data->batch_idxs.empty())) {
+            late.n_kv = tail->swa->get_n_kv();
+            late.raw = ggml_new_tensor_2d(ctx0, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32, late.n_kv, n_tokens);
+            ggml_set_input(late.raw);
+            tail->mask = late;
+        }
+        if (tail->start >= 0 && !ubatch.n_tokens_remaining) {
+            LLAMA_LOG_INFO("spark3: CED tail source=%d start=%d tokens=%d\n", source, tail->start, tail->start + int(hparams.n_swa) + 1);
+        }
+        res->add_input(std::move(tail));
     }
 
     // Spark3 uses interleaved T/H/W for both attention types when M-RoPE is enabled.
@@ -317,17 +465,31 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
 
         const float scale = 1.0f / sqrtf(float(head_dim));
         ggml_tensor * cur;
+        const bool use_tail = late.raw && swa && il > source;
         if (dense) {
+            const auto saved = dense->self_attn_mask_swa;
+            if (use_tail) {
+                dense->self_attn_mask_swa = late;
+            }
             cur = build_attn(dense, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, scale, il);
+            dense->self_attn_mask_swa = saved;
+            if (il == stop) {
+                return;
+            }
         } else {
             const auto & attn = swa ? qsa->swa : qsa->full;
             const auto * cache = attn.mctx;
-            ggml_build_forward_expand(gf, q);
+            if (il != stop) {
+                ggml_build_forward_expand(gf, q);
+            }
             if (k) {
                 ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k, attn.get_k_idxs(), il));
                 ggml_build_forward_expand(gf, cache->cpy_v(ctx0, v, attn.get_v_idxs(), il));
             }
-            auto * mask = attn.self_attn_mask.raw;
+            if (il == stop && swa) {
+                return;
+            }
+            auto * mask = use_tail ? late.raw : attn.self_attn_mask.raw;
             if (!swa) {
                 const int64_t dim = hparams.indexer_head_size;
                 const int64_t heads = hparams.indexer_n_head;
@@ -337,6 +499,9 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                     auto * raw = ggml_pad(ctx0, build_lora_mm(layer.index_k_proj, norm), dim, 0, 0, 0);
                     raw = ggml_reshape_3d(ctx0, raw, 2 * dim, 1, n_tokens);
                     ggml_build_forward_expand(gf, qsa->index->cpy_k(ctx0, raw, qsa->index_idxs, il));
+                }
+                if (il == stop) {
+                    return;
                 }
                 if (qsa->members) {
                     const int64_t blocks = qsa->members->ne[1];

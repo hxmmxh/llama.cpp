@@ -87,6 +87,9 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+
+    // Tokens after this ubatch in a single final-output batch, or -1 otherwise.
+    int32_t n_tokens_remaining = -1;
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()

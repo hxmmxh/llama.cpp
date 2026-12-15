@@ -1109,6 +1109,10 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
         /*.data         =*/ std::move(udata),
     };
 
+    if (n_outputs == 1 && batch.logits[batch.n_tokens - 1]) {
+        res.n_tokens_remaining = batch.n_tokens - n_used;
+    }
+
     if (debug > 0) {
         LLAMA_LOG_DEBUG("%s: added ubatch to split:\n", __func__);
 
