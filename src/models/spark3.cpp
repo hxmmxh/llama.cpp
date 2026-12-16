@@ -425,6 +425,42 @@ ggml_tensor * qsa_scores(ggml_context * ctx, ggml_backend_dev_t device, ggml_ten
     return ggml_add(ctx, score, ggml_cast(ctx, visible, GGML_TYPE_F32));
 }
 
+bool spark3_arc140t(ggml_backend_dev_t dev) {
+    return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
+           std::strncmp(ggml_backend_dev_name(dev), "Vulkan", 6) == 0 &&
+           std::strstr(ggml_backend_dev_description(dev), "Arc(TM) 140T GPU");
+}
+
+// K=1024 selects with Vulkan radix. Its tie order is lane first, then iteration.
+// Lay out consecutive block IDs in that order. The first 512 IDs are sentinels.
+ggml_tensor * spark3_radix_blocks(ggml_context * ctx, ggml_tensor * score) {
+    constexpr int64_t lanes = 1024;
+    constexpr int64_t k = 512;
+    const int64_t blocks = score->ne[0], queries = score->ne[1];
+    const int64_t width = GGML_PAD(k + blocks, lanes);
+    const auto pad = [&](int64_t n, float value) {
+        return ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, queries), value);
+    };
+    auto * padded = ggml_concat(ctx, pad(k, INFINITY), score, 0);
+    if (width > k + blocks) {
+        padded = ggml_concat(ctx, padded, pad(width - k - blocks, -INFINITY), 0);
+    }
+    auto * rows = ggml_reshape_3d(ctx, padded, width / lanes, lanes, queries);
+    auto * interleaved = ggml_cont_2d(ctx, ggml_permute(ctx, rows, 1, 0, 2, 3), width, queries);
+    auto * wide = ggml_top_k(ctx, interleaved, lanes);
+
+    // Undo the transpose: original ID = lane * stride + iteration - k.
+    const float stride = float(width / lanes);
+    auto * idx = ggml_cast(ctx, wide, GGML_TYPE_F32);
+    auto * col = ggml_floor(ctx, ggml_scale(ctx, idx, 1.0f / lanes));
+    auto * ids = ggml_add(ctx, ggml_scale_bias(ctx, idx, stride, -k), ggml_scale(ctx, col, float(1 - width)));
+
+    // Compact by ID only. The 512 real IDs are nonnegative and all sentinels are negative.
+    auto * keep = ggml_top_k(ctx, ids, k);
+    auto * result = ggml_get_rows(ctx, ggml_reshape_3d(ctx, ids, 1, lanes, queries), keep);
+    return ggml_cast(ctx, ggml_reshape_2d(ctx, result, k, queries), GGML_TYPE_I32);
+}
+
 // Resolve cutoff ties by block order without perturbing close but unequal scores.
 ggml_tensor * spark3_top_blocks(ggml_context * ctx, ggml_backend_dev_t device, ggml_tensor * score, int64_t k,
                                 bool offload_kqv) {
@@ -434,12 +470,13 @@ ggml_tensor * spark3_top_blocks(ggml_context * ctx, ggml_backend_dev_t device, g
     }
     // The Arc 140T Vulkan N-ary selector keeps earlier columns on cutoff ties
     // for K=512. The fused indexer accumulates from +0 with positive weights.
-    // Other Top-K implementations need not preserve ties (e.g. radix-select).
-    if (offload_kqv && device && k == 512 && blocks <= 65536 && score->op == GGML_OP_LIGHTNING_INDEXER &&
-            ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
-            std::strncmp(ggml_backend_dev_name(device), "Vulkan", 6) == 0 &&
-            std::strstr(ggml_backend_dev_description(device), "Arc(TM) 140T GPU") &&
-            !getenv("LLAMA_SPARK3_DISABLE_SINGLE_TOP_K")) {
+    // Radix selection needs an explicit permutation to preserve those ties.
+    if (offload_kqv && k == 512 && blocks <= 65536 && score->op == GGML_OP_LIGHTNING_INDEXER &&
+            spark3_arc140t(device) && !getenv("LLAMA_SPARK3_DISABLE_SINGLE_TOP_K")) {
+        if (((queries == 512 && blocks >= 4096) || (queries == 1 && blocks >= 8192)) &&
+                blocks <= 16384 && !getenv("LLAMA_SPARK3_DISABLE_RADIX")) {
+            return spark3_radix_blocks(ctx, score);
+        }
         auto * picks = ggml_top_k(ctx, score, k);
         if (ggml_backend_dev_supports_op(device, picks)) {
             return picks;
