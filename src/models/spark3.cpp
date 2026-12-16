@@ -426,10 +426,24 @@ ggml_tensor * qsa_scores(ggml_context * ctx, ggml_backend_dev_t device, ggml_ten
 }
 
 // Resolve cutoff ties by block order without perturbing close but unequal scores.
-ggml_tensor * spark3_top_blocks(ggml_context * ctx, ggml_backend_dev_t device, ggml_tensor * score, int64_t k) {
+ggml_tensor * spark3_top_blocks(ggml_context * ctx, ggml_backend_dev_t device, ggml_tensor * score, int64_t k,
+                                bool offload_kqv) {
     const int64_t blocks = score->ne[0], queries = score->ne[1];
     if (k == blocks) {
         return ggml_top_k(ctx, score, k);
+    }
+    // The Arc 140T Vulkan N-ary selector keeps earlier columns on cutoff ties
+    // for K=512. The fused indexer accumulates from +0 with positive weights.
+    // Other Top-K implementations need not preserve ties (e.g. radix-select).
+    if (offload_kqv && device && k == 512 && blocks <= 65536 && score->op == GGML_OP_LIGHTNING_INDEXER &&
+            ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
+            std::strncmp(ggml_backend_dev_name(device), "Vulkan", 6) == 0 &&
+            std::strstr(ggml_backend_dev_description(device), "Arc(TM) 140T GPU") &&
+            !getenv("LLAMA_SPARK3_DISABLE_SINGLE_TOP_K")) {
+        auto * picks = ggml_top_k(ctx, score, k);
+        if (ggml_backend_dev_supports_op(device, picks)) {
+            return picks;
+        }
     }
     // Visible scores are nonnegative. Map -inf to -1 so two hidden
     // blocks compare equal when fewer than k blocks are visible.
@@ -662,7 +676,7 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                     iq = build_norm(ggml_reshape_3d(ctx0, iq, dim, heads, n_tokens), layer.index_q_norm, nullptr, LLM_NORM_RMS, il);
                     iq = apply_rope(iq, pos);
                     auto * score = qsa_scores(ctx0, model.dev_layer(il), iq, pooled[hparams.kv_source(il)], qsa->visible);
-                    auto * picks = spark3_top_blocks(ctx0, model.dev_layer(il), score, hparams.indexer_top_k / ratio);
+                    auto * picks = spark3_top_blocks(ctx0, model.dev_layer(il), score, hparams.indexer_top_k / ratio, cparams.offload_kqv);
                     // On integrated Vulkan GPUs a dense mask still scans the entire
                     // history. Keep the dense path for short contexts and any masks
                     // whose visibility is not fully described by the causal pools.
