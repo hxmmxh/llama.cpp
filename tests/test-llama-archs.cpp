@@ -1197,6 +1197,33 @@ static void test_spark3_qsa_selection(llama_model * model, const std::vector<lla
     GGML_ASSERT(checked == 2);
 }
 
+// The last CED ubatch has three queries and a partial four-token pool.
+static void test_spark3_tail_query(llama_model * model, const std::vector<llama_token> & tokens) {
+    auto params = llama_context_default_params();
+    params.n_ctx = 256;
+    params.n_ubatch = 64;
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const auto run = [&](int first, int last) {
+        llama_context_ptr ctx(llama_init_from_model(model, params));
+        GGML_ASSERT(ctx);
+        common_batch batch(ctx.get());
+        for (int i = 0; i < 67; ++i) {
+            batch.add(tokens[i], i, 0, i >= first && i <= last);
+        }
+        GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+        std::vector<float> logits;
+        for (int i = first; i <= last; ++i) {
+            const float * row = llama_get_logits_ith(ctx.get(), i);
+            GGML_ASSERT(row);
+            logits.insert(logits.end(), row, row + n_vocab);
+        }
+        return logits;
+    };
+    const auto both = run(65, 66);
+    GGML_ASSERT(nmse({ both.begin(), both.begin() + n_vocab }, run(65, 65)) < 1e-6);
+    GGML_ASSERT(nmse({ both.begin() + n_vocab, both.end() }, run(66, 66)) < 1e-6);
+}
+
 // Layers 1 and 3 share index keys. Cross the first 16 complete pools,
 // then replace the end of the cached prefix with a different continuation.
 static void test_spark3_pool_cache(llama_model * model, const std::vector<llama_token> & tokens) {
@@ -1740,6 +1767,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             gguf_set_val_u32(sparse.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8);
                             auto model = get_model(sparse.get(), nullptr, seed, stdev, dc.devs, dc.split_mode);
                             test_spark3_qsa_selection(model.get(), tokens);
+                            test_spark3_tail_query(model.get(), tokens);
                             test_spark3_pool_cache(model.get(), tokens);
                         }
                         const double nmse_val = nmse(logits_cpu, logits_dev);

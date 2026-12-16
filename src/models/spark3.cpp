@@ -354,9 +354,9 @@ struct spark3_input : llm_graph_input_i {
     // stream: its eight heads share a list, but adjacent queries generally
     // pick different blocks. Only the gather indices and mask are materialized.
     ggml_tensor * selected_rows(ggml_context * ctx, ggml_tensor * picks, ggml_tensor * score,
-                                ggml_type type, int64_t n_kv) const {
-        const int64_t width = GGML_PAD(picks->ne[0] * members->ne[0] + tail->ne[0], 256);
-        ggml_tensor * args[] = { picks, score, members, tail };
+                                ggml_tensor * query_tail, ggml_type type, int64_t n_kv) const {
+        const int64_t width = GGML_PAD(picks->ne[0] * members->ne[0] + query_tail->ne[0], 256);
+        ggml_tensor * args[] = { picks, score, members, query_tail };
         auto * rows = ggml_custom_4d(ctx, type, width, picks->ne[1], 1, 1, args, 4,
                 nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
         const int32_t config[] = { int32_t(n_kv), 1 };
@@ -489,7 +489,7 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
         !cparams.embeddings_nextn && !cparams.training && !cparams.cb_eval && !cparams.embeddings_layer_inp_dev &&
         std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool v) { return v; });
     int stop = kv_only ? last_kv : -1;
-    auto * out_ids = stop < 0 ? build_inp_out_ids() : nullptr;
+    bool last_query_only = false;
     auto * dense = hparams.indexer_kpool ? nullptr : build_attn_inp_kv_iswa();
     spark3_input * qsa = nullptr;
     std::vector<ggml_tensor *> pooled(n_layer);
@@ -530,10 +530,13 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
             tail->mask = late;
         }
         if (tail->start >= 0 && !ubatch.n_tokens_remaining) {
+            last_query_only = qsa && n_tokens > 1 && params.n_outputs == 1 && ubatch.output[n_tokens - 1];
             LLAMA_LOG_INFO("spark3: CED tail source=%d start=%d tokens=%d\n", source, tail->start, tail->start + int(hparams.n_swa) + 1);
         }
         res->add_input(std::move(tail));
     }
+
+    auto * out_ids = stop < 0 && !last_query_only ? build_inp_out_ids() : nullptr;
 
     // Spark3 uses interleaved T/H/W for both attention types when M-RoPE is enabled.
     // SWA rotates more pairs, e.g. 256 dimensions give 43 T, 43 H and 42 W pairs.
@@ -571,6 +574,22 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                     ext_factor, attn_factor, beta_fast, beta_slow);
         };
 
+        // The last CED layer reads shared KV. Only its query and residual need the output row.
+        const bool trim = last_query_only && il == n_layer - 1;
+        const int64_t n_queries = trim ? 1 : n_tokens;
+        const auto query_rows = [&](ggml_tensor * x) {
+            if (!trim) {
+                return x;
+            }
+            // Give sliced masks and indices aligned storage for Vulkan.
+            return ggml_cont(ctx0, ggml_view_2d(ctx0, x, x->ne[0], 1, x->nb[1], (n_tokens - 1) * x->nb[1]));
+        };
+        if (trim) {
+            inp = query_rows(inp);
+            const int64_t axes = pos->ne[0] / n_tokens;
+            auto * last = ggml_view_2d(ctx0, pos, 1, axes, n_tokens * pos->nb[0], (n_tokens - 1) * pos->nb[0]);
+            pos = ggml_cont_1d(ctx0, last, axes);
+        }
         auto * norm = build_norm(inp, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
         ggml_tensor * q;
         if (layer.wq_a) {
@@ -580,7 +599,7 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
         } else {
             q = build_lora_mm(layer.wq, norm);
         }
-        q = apply_rope(ggml_reshape_3d(ctx0, q, head_dim, n_head, n_tokens), pos);
+        q = apply_rope(ggml_reshape_3d(ctx0, q, head_dim, n_head, n_queries), pos);
         cb(q, "Qcur_rope", il);
 
         ggml_tensor * k = nullptr;
@@ -619,7 +638,7 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                 return;
             }
             ggml_tensor * kv_rows = nullptr;
-            auto * mask = use_tail ? late.raw : attn.self_attn_mask.raw;
+            auto * mask = query_rows(use_tail ? late.raw : attn.self_attn_mask.raw);
             if (!swa) {
                 const int64_t dim = hparams.indexer_head_size;
                 const int64_t heads = hparams.indexer_n_head;
@@ -673,9 +692,11 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                         }
                     }
                     auto * iq = build_lora_mm(layer.index_q_proj, norm);
-                    iq = build_norm(ggml_reshape_3d(ctx0, iq, dim, heads, n_tokens), layer.index_q_norm, nullptr, LLM_NORM_RMS, il);
+                    iq = build_norm(ggml_reshape_3d(ctx0, iq, dim, heads, n_queries), layer.index_q_norm, nullptr, LLM_NORM_RMS, il);
                     iq = apply_rope(iq, pos);
-                    auto * score = qsa_scores(ctx0, model.dev_layer(il), iq, pooled[hparams.kv_source(il)], qsa->visible);
+                    auto * visible = query_rows(qsa->visible);
+                    auto * tail = query_rows(qsa->tail);
+                    auto * score = qsa_scores(ctx0, model.dev_layer(il), iq, pooled[hparams.kv_source(il)], visible);
                     auto * picks = spark3_top_blocks(ctx0, model.dev_layer(il), score, hparams.indexer_top_k / ratio, cparams.offload_kqv);
                     // On integrated Vulkan GPUs a dense mask still scans the entire
                     // history. Keep the dense path for short contexts and any masks
@@ -687,17 +708,17 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                             mask->ne[0] > GGML_PAD(hparams.indexer_top_k + ratio, 256) &&
                             ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
                             std::strncmp(ggml_backend_dev_name(dev), "Vulkan", 6) == 0) {
-                        auto * ids = qsa->selected_rows(ctx0, picks, score, GGML_TYPE_I32, mask->ne[0]);
-                        auto * sel = qsa->selected_rows(ctx0, picks, score, mask->type, mask->ne[0]);
+                        auto * ids = qsa->selected_rows(ctx0, picks, score, tail, GGML_TYPE_I32, mask->ne[0]);
+                        auto * sel = qsa->selected_rows(ctx0, picks, score, tail, mask->type, mask->ne[0]);
                         if (ggml_backend_dev_supports_op(dev, ids) && ggml_backend_dev_supports_op(dev, sel)) {
                             kv_rows = ids;
-                            mask = ggml_reshape_4d(ctx0, sel, sel->ne[0], 1, 1, n_tokens);
+                            mask = ggml_reshape_4d(ctx0, sel, sel->ne[0], 1, 1, n_queries);
                             res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, ids, il});
                             res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel, il});
                         }
                     }
                     if (!kv_rows) {
-                        mask = ggml_top_k_mask(ctx0, mask, picks, score, qsa->members, qsa->tail);
+                        mask = ggml_top_k_mask(ctx0, mask, picks, score, qsa->members, tail);
                     }
                     cb(mask, "kq_mask_qsa", il);
                 }
@@ -708,9 +729,9 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
         }
         if (layer.wqkv_gate) {
             auto * gate = ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, norm));
-            cur = ggml_reshape_3d(ctx0, cur, head_dim, n_head, n_tokens);
-            cur = ggml_mul(ctx0, cur, ggml_reshape_3d(ctx0, gate, 1, n_head, n_tokens));
-            cur = ggml_reshape_2d(ctx0, cur, head_dim * n_head, n_tokens);
+            cur = ggml_reshape_3d(ctx0, cur, head_dim, n_head, n_queries);
+            cur = ggml_mul(ctx0, cur, ggml_reshape_3d(ctx0, gate, 1, n_head, n_queries));
+            cur = ggml_reshape_2d(ctx0, cur, head_dim * n_head, n_queries);
         }
         cur = build_lora_mm(layer.wo, cur);
 
