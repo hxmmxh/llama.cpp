@@ -169,6 +169,11 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
+    // Derived Spark3 index keys are not part of serialized KV state.
+    ggml_tensor * pooled_keys(int32_t il) const { return layers[map_layer_ids.at(il)].pooled; }
+    int64_t pooled_prefix() const { return pooled_blocks; }
+    void commit_pool();
+
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
     // The stream holding seq_id's cells.
@@ -294,6 +299,7 @@ private:
 
         ggml_tensor * k_rot = nullptr;
         ggml_tensor * v_rot = nullptr;
+        ggml_tensor * pooled = nullptr;
     };
 
     bool v_trans = true;  // the value tensor is transposed
@@ -305,6 +311,7 @@ private:
     const uint32_t n_swa = 0;
 
     const bool is_indexer = false;
+    int64_t pooled_blocks = 0;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
@@ -432,6 +439,10 @@ public:
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const { return kv->get_cells(seq_id); }
     const std::vector<llama_ubatch> & get_ubatches() const { return ubatches; }
 
+    ggml_tensor * pooled_keys(int32_t il) const { return kv->pooled_keys(il); }
+    int64_t pooled_prefix() const { return ubatches.empty() ? 0 : kv->pooled_prefix(); }
+    void mark_pool_write() const { pool_write = true; }
+
     // For a new sequence, keep [p0, end) on completion or discard it on abort.
     void set_seq_keep_from(llama_seq_id seq_id, llama_pos p0) const;
     llama_pos get_seq_keep_from(llama_seq_id seq_id) const { return seq_id == keep_seq ? keep_from : -1; }
@@ -498,6 +509,7 @@ private:
     // batch processing context
     //
 
+    mutable bool pool_write = false;
     mutable llama_seq_id keep_seq  = -1;
     mutable llama_pos    keep_from = -1;
 

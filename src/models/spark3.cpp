@@ -239,6 +239,13 @@ struct spark3_input : llm_graph_input_i {
     ggml_tensor * pos     = nullptr;
     ggml_tensor * visible = nullptr;
     ggml_tensor * tail    = nullptr;
+    ggml_tensor * pool_rows = nullptr;
+    int64_t prefix = 0;
+
+    int64_t reusable_blocks() const {
+        // Keep a nonempty suffix for new groups and padding.
+        return std::min(index->pooled_prefix(), members->ne[1] - 16);
+    }
 
     spark3_input(ggml_context * ctx, const llama_ubatch & batch, const llama_hparams & hp,
                  const llama_cparams & cp, const llama_kv_cache_dsa_iswa_context * mem) :
@@ -274,7 +281,8 @@ struct spark3_input : llm_graph_input_i {
         full.mctx = mem->get_dsa()->get_mla();
         swa.mctx  = mem->get_swa();
         index     = mem->get_dsa()->get_lid();
-        return index_idxs->ne[0] == params.ubatch.n_tokens &&
+        return (!pool_rows || prefix == reusable_blocks()) &&
+               index_idxs->ne[0] == params.ubatch.n_tokens &&
                full.self_attn_mask.n_kv == full.mctx->get_n_kv() &&
                swa.self_attn_mask.n_kv  == swa.mctx->get_n_kv();
     }
@@ -360,6 +368,15 @@ struct spark3_input : llm_graph_input_i {
         full.set_input(batch);
         swa.set_input(batch);
         index->set_input_k_idxs(index_idxs, batch);
+        if (pool_rows) {
+            std::vector<int32_t> rows(pool_rows->ne[0]);
+            std::iota(rows.begin(), rows.end(), int32_t(prefix));
+            ggml_backend_tensor_set(pool_rows, rows.data(), 0, ggml_nbytes(pool_rows));
+            // Unified KV can use other sequence IDs even with n_seq_max == 1.
+            if (batch->n_seqs_unq == 1 && batch->seq_id_unq[0] == 0) {
+                index->mark_pool_write();
+            }
+        }
         if (!members || !members->buffer || set_contiguous_pool(batch)) {
             return;
         }
@@ -607,18 +624,39 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                     if (layer.index_k_proj) {
                         auto * raw = qsa->index->get_k(ctx0, il);
                         raw = ggml_view_2d(ctx0, raw, dim, raw->ne[2], raw->nb[2], 0);
-                        auto * ids = ggml_reshape_1d(ctx0, qsa->members, ratio * blocks);
+                        // Cache only source layers and only on full single-token graphs.
+                        auto * cache = n_tokens == 1 && stop < 0 && !cparams.cb_eval && !cparams.training ?
+                                qsa->index->pooled_keys(il) : nullptr;
+                        const int64_t prefix = cache ? qsa->reusable_blocks() : 0;
+                        const int64_t count = blocks - prefix;
+                        auto * ids = ggml_view_1d(ctx0, qsa->members, ratio * count, prefix * qsa->members->nb[1]);
                         auto * rows = ggml_get_rows(ctx0, raw, ids);
                         // Pool consecutive rows directly without transposing the entire index cache.
                         auto * keys = ggml_pool_2d(ctx0, rows, GGML_OP_POOL_AVG, 1, ratio, 1, ratio, 0, 0);
                         const auto dev = model.dev_layer(il);
                         if (!dev || !ggml_backend_dev_supports_op(dev, keys)) {
-                            auto * groups = ggml_reshape_3d(ctx0, rows, dim, ratio, blocks);
+                            auto * groups = ggml_reshape_3d(ctx0, rows, dim, ratio, count);
                             keys = ggml_mean(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, groups, 1, 0, 2, 3)));
                         }
-                        keys = build_norm(ggml_reshape_2d(ctx0, keys, dim, blocks), layer.index_k_norm, nullptr, LLM_NORM_RMS, il);
-                        keys = apply_rope(ggml_reshape_3d(ctx0, keys, dim, 1, blocks), qsa->pos);
-                        pooled[il] = ggml_reshape_2d(ctx0, keys, dim, blocks);
+                        keys = build_norm(ggml_reshape_2d(ctx0, keys, dim, count), layer.index_k_norm, nullptr, LLM_NORM_RMS, il);
+                        auto * positions = qsa->pos;
+                        if (prefix) {
+                            const int axes = hparams.n_pos_per_embd();
+                            positions = ggml_view_2d(ctx0, positions, count, axes, blocks * positions->nb[0], prefix * positions->nb[0]);
+                            positions = ggml_cont_1d(ctx0, positions, count * axes);
+                        }
+                        keys = apply_rope(ggml_reshape_3d(ctx0, keys, dim, 1, count), positions);
+                        pooled[il] = ggml_reshape_2d(ctx0, keys, dim, count);
+                        if (cache) {
+                            if (!qsa->pool_rows) {
+                                qsa->prefix = prefix;
+                                qsa->pool_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, count);
+                                ggml_set_input(qsa->pool_rows);
+                                LLAMA_LOG_DEBUG("spark3: pooled index prefix=%lld refresh=%lld\n", (long long) prefix, (long long) count);
+                            }
+                            auto * dst = ggml_view_2d(ctx0, cache, dim, blocks, cache->nb[1], 0);
+                            pooled[il] = ggml_set_rows(ctx0, dst, pooled[il], qsa->pool_rows);
+                        }
                     }
                     auto * iq = build_lora_mm(layer.index_q_proj, norm);
                     iq = build_norm(ggml_reshape_3d(ctx0, iq, dim, heads, n_tokens), layer.index_q_norm, nullptr, LLM_NORM_RMS, il);

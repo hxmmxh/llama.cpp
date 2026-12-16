@@ -1197,6 +1197,41 @@ static void test_spark3_qsa_selection(llama_model * model, const std::vector<lla
     GGML_ASSERT(checked == 2);
 }
 
+// Layers 1 and 3 share index keys. Cross the first 16 complete pools,
+// then replace the end of the cached prefix with a different continuation.
+static void test_spark3_pool_cache(llama_model * model, const std::vector<llama_token> & tokens) {
+    const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    const auto run = [&](bool reference) {
+        auto params = llama_context_default_params();
+        params.n_ctx = 256;
+        params.swa_full = true;
+        if (reference) {
+            // Evaluation callbacks require the full pooling graph.
+            params.cb_eval = [](ggml_tensor *, bool, void *) { return false; };
+        }
+        llama_context_ptr ctx(llama_init_from_model(model, params));
+        GGML_ASSERT(ctx);
+        get_logits(model, ctx.get(), { tokens.begin(), tokens.begin() + 60 });
+
+        std::vector<float> logits;
+        common_batch batch(ctx.get());
+        for (int branch = 0; branch < 2; ++branch) {
+            if (branch) {
+                GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, 60, -1));
+            }
+            for (int i = 60; i < 70; ++i) {
+                batch.clear();
+                batch.add(tokens[i + branch * 10], i, 0, true);
+                GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+                const float * row = llama_get_logits_ith(ctx.get(), -1);
+                logits.insert(logits.end(), row, row + n_vocab);
+            }
+        }
+        return logits;
+    };
+    GGML_ASSERT(nmse(run(true), run(false)) < 1e-6);
+}
+
 static bool check_causal_attn_toggle(
         llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens) {
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
@@ -1705,6 +1740,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             gguf_set_val_u32(sparse.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8);
                             auto model = get_model(sparse.get(), nullptr, seed, stdev, dc.devs, dc.split_mode);
                             test_spark3_qsa_selection(model.get(), tokens);
+                            test_spark3_pool_cache(model.get(), tokens);
                         }
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);

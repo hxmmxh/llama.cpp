@@ -101,6 +101,9 @@ llama_kv_cache::llama_kv_cache(
 
     const uint32_t n_layer = hparams.n_layer_all;
 
+    const bool cache_pool = is_indexer && model.arch == LLM_ARCH_SPARK3 && n_seq_max == 1 &&
+            hparams.indexer_kpool && kv_size > hparams.indexer_top_k && !getenv("LLAMA_SPARK3_DISABLE_POOL_CACHE");
+
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
@@ -114,7 +117,7 @@ llama_kv_cache::llama_kv_cache(
         auto it = ctx_map.find(buft);
         if (it == ctx_map.end()) {
             ggml_init_params params = {
-                /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                /*.mem_size   =*/ size_t((2u*(1 + n_stream) + cache_pool)*n_layer*ggml_tensor_overhead()),
                 /*.mem_buffer =*/ NULL,
                 /*.no_alloc   =*/ true,
             };
@@ -247,6 +250,11 @@ llama_kv_cache::llama_kv_cache(
         map_layer_ids[il] = layers.size();
 
         layers.push_back({ il, k, v, model.layers[il].k_cache_s, model.layers[il].v_cache_s, k_stream, v_stream, });
+        if (cache_pool) {
+            const auto blocks = GGML_PAD(kv_size / hparams.indexer_kpool, 16);
+            layers.back().pooled = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hparams.indexer_head_size, blocks);
+            ggml_format_name(layers.back().pooled, "cache_pooled_index_l%d", il);
+        }
     }
 
     if (reuse) {
@@ -422,6 +430,7 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 }
 
 void llama_kv_cache::clear(bool data) {
+    pooled_blocks = 0;
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -435,6 +444,7 @@ void llama_kv_cache::clear(bool data) {
 }
 
 bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    pooled_blocks = 0;
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return true;
@@ -492,6 +502,7 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 }
 
 void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    pooled_blocks = 0;
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -584,6 +595,7 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
 }
 
 void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
+    pooled_blocks = 0;
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -611,6 +623,7 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    pooled_blocks = 0;
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -661,6 +674,7 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    pooled_blocks = 0;
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -1151,6 +1165,12 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
+    }
+
+    // A new member can change the order of previous pools unless it is appended.
+    if (pooled_blocks && (ubatch.n_tokens != 1 || ubatch.n_seqs_unq != 1 || ubatch.seq_id_unq[0] != 0 ||
+            ubatch.pos[0] <= get_cells(0).seq_pos_max(0) || !get_cells(0).is_empty(sinfo.idxs[0][0]))) {
+        pooled_blocks = 0;
     }
 
     // keep track of the max sequence position that we would overwrite with this ubatch
@@ -2467,6 +2487,7 @@ void llama_kv_cache::state_read_sinfo(
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
 const slot_info_vec_t *   sinfos_in) {
+    pooled_blocks = 0;
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -3018,6 +3039,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
 }
 
 void llama_kv_cache::state_clear(llama_seq_id seq_id) {
+    pooled_blocks = 0;
     if (seq_id == -1) {
         clear(true);
         return;
@@ -3047,6 +3069,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id) {
 
 // the cleared ranges mirror the write pattern of state_read_data() - keep both in sync
 void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo) {
+    pooled_blocks = 0;
     if (seq_id == -1) {
         clear(true);
         return;
@@ -3181,8 +3204,19 @@ void llama_kv_cache_context::set_seq_keep_from(llama_seq_id seq_id, llama_pos p0
     keep_from = p0;
 }
 
+void llama_kv_cache::commit_pool() {
+    // Only complete groups are stable. Round down to limit graph rebuilds.
+    pooled_blocks = get_cells(0).seq_n_cells(0) / hparams.indexer_kpool / 16 * 16;
+}
+
 bool llama_kv_cache_context::next() {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
+
+    // next() runs only after successful graph submission.
+    if (pool_write) {
+        kv->commit_pool();
+        pool_write = false;
+    }
 
     if (++i_cur >= ubatches.size()) {
         return false;
