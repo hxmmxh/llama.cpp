@@ -6,7 +6,9 @@
 #include "llama-kv-cache.h"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 void llama_model_spark3::load_arch_hparams(llama_model_loader & ml) {
@@ -254,7 +256,9 @@ struct spark3_input : llm_graph_input_i {
         const int64_t ratio = hp.indexer_kpool;
         const int64_t n_kv = full.mctx->get_n_kv();
         if (n_kv > hp.indexer_top_k) {
-            const int64_t blocks = GGML_PAD(n_kv / ratio + cp.n_seq_max, 16);
+            // A single sequence has at most floor(n_kv / ratio) complete groups.
+            const int64_t extra = cp.n_seq_max > 1 ? cp.n_seq_max : 0;
+            const int64_t blocks = GGML_PAD(n_kv / ratio + extra, 16);
             members = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ratio, blocks);
             pos     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, blocks * hp.n_pos_per_embd());
             visible = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, blocks, batch.n_tokens);
@@ -275,11 +279,88 @@ struct spark3_input : llm_graph_input_i {
                swa.self_attn_mask.n_kv  == swa.mctx->get_n_kv();
     }
 
+    // For a single contiguous text sequence, cell, position and rank
+    // coincide. Verify the layout on every use, including after rollback.
+    bool set_contiguous_pool(const llama_ubatch * batch) const {
+        if (full.cparams.n_seq_max != 1 || !batch->token || batch->embd || batch->seq_id[0][0] != 0) {
+            return false;
+        }
+        for (auto * t : { members, pos, visible, tail }) {
+            if (!t->buffer || !ggml_backend_buffer_is_host(t->buffer)) {
+                return false;
+            }
+        }
+        const auto & cells = full.mctx->get_cells(0);
+        const uint32_t n = cells.seq_n_cells(0);
+        if (n > full.mctx->get_n_kv()) {
+            return false;
+        }
+        for (uint32_t i = 0; i < batch->n_tokens; ++i) {
+            if (batch->pos[i] < 0 || uint32_t(batch->pos[i]) >= n) {
+                return false;
+            }
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            if (cells.is_empty(i) || cells.pos_get(i) != llama_pos(i) || !cells.seq_has(i, 0)) {
+                return false;
+            }
+        }
+
+        const int64_t ratio = members->ne[0], blocks = members->ne[1];
+        auto * ids = static_cast<int32_t *>(members->data);
+        auto * p = static_cast<int32_t *>(pos->data);
+        auto * mask = static_cast<ggml_fp16_t *>(visible->data);
+        auto * extra = static_cast<int32_t *>(tail->data);
+        const int64_t complete = n / ratio;
+        std::iota(ids, ids + complete * ratio, 0);
+        std::fill(ids + complete * ratio, ids + blocks * ratio, 0);
+        std::fill_n(p, pos->ne[0], 0);
+        for (int64_t b = 0; b < complete; ++b) {
+            p[b] = b * ratio;
+            if (pos->ne[0] == 4 * blocks) {
+                const auto & ext = cells.ext_get(p[b]);
+                p[blocks + b] = ext.y;
+                p[2 * blocks + b] = ext.x;
+                p[3 * blocks + b] = p[b];
+            }
+        }
+
+        // A completed group is ranked immediately. A row list counts every
+        // entry, so pad a partial tail with invalid cells, not repeated keys.
+        const auto hidden = ggml_fp32_to_fp16(-INFINITY);
+        for (uint32_t i = 0; i < batch->n_tokens; ++i) {
+            const int64_t end = int64_t(batch->pos[i]) + 1;
+            const int64_t count = end / ratio;
+            std::fill_n(mask, count, ggml_fp32_to_fp16(0.0f));
+            std::fill(mask + count, mask + blocks, hidden);
+            const int64_t rem = end % ratio;
+            std::iota(extra, extra + rem, int32_t(end - rem));
+            std::fill(extra + rem, extra + ratio, -1);
+            mask += blocks;
+            extra += ratio;
+        }
+        return true;
+    }
+
+    // Reuse the same row-list op as Qwen4 QSA. Each query is its own
+    // stream: its eight heads share a list, but adjacent queries generally
+    // pick different blocks. Only the gather indices and mask are materialized.
+    ggml_tensor * selected_rows(ggml_context * ctx, ggml_tensor * picks, ggml_tensor * score,
+                                ggml_type type, int64_t n_kv) const {
+        const int64_t width = GGML_PAD(picks->ne[0] * members->ne[0] + tail->ne[0], 256);
+        ggml_tensor * args[] = { picks, score, members, tail };
+        auto * rows = ggml_custom_4d(ctx, type, width, picks->ne[1], 1, 1, args, 4,
+                nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_top_k_rows"));
+        const int32_t config[] = { int32_t(n_kv), 1 };
+        std::memcpy(&rows->op_params[GGML_INTERNAL_OP_PARAMS], config, sizeof(config));
+        return rows;
+    }
+
     void set_input(const llama_ubatch * batch) override {
         full.set_input(batch);
         swa.set_input(batch);
         index->set_input_k_idxs(index_idxs, batch);
-        if (!members || !members->buffer) {
+        if (!members || !members->buffer || set_contiguous_pool(batch)) {
             return;
         }
 
@@ -296,6 +377,7 @@ struct spark3_input : llm_graph_input_i {
         for (int64_t i = 0; i < tail->ne[1]; ++i) {
             auto * row = extra.data() + i * ratio;
             if (row[ratio - 1] == row[ratio - 2]) {
+                std::fill(std::unique(row, row + ratio), row + ratio, -1);
                 continue;
             }
             int64_t b = 0;
@@ -327,17 +409,33 @@ ggml_tensor * qsa_scores(ggml_context * ctx, ggml_backend_dev_t device, ggml_ten
 }
 
 // Resolve cutoff ties by block order without perturbing close but unequal scores.
-ggml_tensor * spark3_top_blocks(ggml_context * ctx, ggml_tensor * score, int64_t k) {
+ggml_tensor * spark3_top_blocks(ggml_context * ctx, ggml_backend_dev_t device, ggml_tensor * score, int64_t k) {
     const int64_t blocks = score->ne[0], queries = score->ne[1];
     if (k == blocks) {
         return ggml_top_k(ctx, score, k);
     }
-    auto * sorted = ggml_argsort(ctx, score, GGML_SORT_ORDER_DESC);
-    auto * kth = ggml_view_2d(ctx, sorted, 1, queries, sorted->nb[1], (k - 1) * sorted->nb[0]);
-    // Invisible blocks score -inf. Use -1 for the comparison so identical infinities give a zero difference.
+    // Visible scores are nonnegative. Map -inf to -1 so two hidden
+    // blocks compare equal when fewer than k blocks are visible.
     auto * finite = ggml_clamp(ctx, score, -1.0f, std::numeric_limits<float>::max());
-    auto * threshold = ggml_get_rows(ctx, ggml_reshape_3d(ctx, finite, 1, blocks, queries), kth);
-    auto * groups = ggml_sgn(ctx, ggml_sub(ctx, finite, ggml_reshape_2d(ctx, threshold, 1, queries)));
+    auto * rows = ggml_reshape_3d(ctx, finite, 1, blocks, queries);
+    ggml_tensor * delta = nullptr;
+    if (device && blocks > 2048) {
+        // Avoid sorting the whole history. The minimum of an unordered
+        // top-k is the same cutoff for every choice among tied blocks.
+        auto * picks = ggml_top_k(ctx, score, k);
+        auto * values = ggml_reshape_2d(ctx, ggml_get_rows(ctx, rows, picks), k, queries);
+        auto * neg_min = ggml_pool_1d(ctx, ggml_scale(ctx, values, -1.0f), GGML_OP_POOL_MAX, k, k, 0);
+        if (ggml_backend_dev_supports_op(device, neg_min)) {
+            delta = ggml_add(ctx, finite, neg_min);
+        }
+    }
+    if (!delta) {
+        auto * sorted = ggml_argsort(ctx, score, GGML_SORT_ORDER_DESC);
+        auto * kth = ggml_view_2d(ctx, sorted, 1, queries, sorted->nb[1], (k - 1) * sorted->nb[0]);
+        auto * threshold = ggml_get_rows(ctx, rows, kth);
+        delta = ggml_sub(ctx, finite, ggml_reshape_2d(ctx, threshold, 1, queries));
+    }
+    auto * groups = ggml_sgn(ctx, delta);
     auto * order = ggml_arange(ctx, 0, blocks, 1);
     return ggml_top_k(ctx, ggml_sub(ctx, ggml_scale(ctx, groups, blocks), order), k);
 }
@@ -489,6 +587,7 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
             if (il == stop && swa) {
                 return;
             }
+            ggml_tensor * kv_rows = nullptr;
             auto * mask = use_tail ? late.raw : attn.self_attn_mask.raw;
             if (!swa) {
                 const int64_t dim = hparams.indexer_head_size;
@@ -509,8 +608,14 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                         auto * raw = qsa->index->get_k(ctx0, il);
                         raw = ggml_view_2d(ctx0, raw, dim, raw->ne[2], raw->nb[2], 0);
                         auto * ids = ggml_reshape_1d(ctx0, qsa->members, ratio * blocks);
-                        auto * rows = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, raw, ids), dim, ratio, blocks);
-                        auto * keys = ggml_mean(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, rows, 1, 0, 2, 3)));
+                        auto * rows = ggml_get_rows(ctx0, raw, ids);
+                        // Pool consecutive rows directly without transposing the entire index cache.
+                        auto * keys = ggml_pool_2d(ctx0, rows, GGML_OP_POOL_AVG, 1, ratio, 1, ratio, 0, 0);
+                        const auto dev = model.dev_layer(il);
+                        if (!dev || !ggml_backend_dev_supports_op(dev, keys)) {
+                            auto * groups = ggml_reshape_3d(ctx0, rows, dim, ratio, blocks);
+                            keys = ggml_mean(ctx0, ggml_cont(ctx0, ggml_permute(ctx0, groups, 1, 0, 2, 3)));
+                        }
                         keys = build_norm(ggml_reshape_2d(ctx0, keys, dim, blocks), layer.index_k_norm, nullptr, LLM_NORM_RMS, il);
                         keys = apply_rope(ggml_reshape_3d(ctx0, keys, dim, 1, blocks), qsa->pos);
                         pooled[il] = ggml_reshape_2d(ctx0, keys, dim, blocks);
@@ -519,13 +624,34 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                     iq = build_norm(ggml_reshape_3d(ctx0, iq, dim, heads, n_tokens), layer.index_q_norm, nullptr, LLM_NORM_RMS, il);
                     iq = apply_rope(iq, pos);
                     auto * score = qsa_scores(ctx0, model.dev_layer(il), iq, pooled[hparams.kv_source(il)], qsa->visible);
-                    auto * picks = spark3_top_blocks(ctx0, score, hparams.indexer_top_k / ratio);
-                    mask = ggml_top_k_mask(ctx0, mask, picks, score, qsa->members, qsa->tail);
+                    auto * picks = spark3_top_blocks(ctx0, model.dev_layer(il), score, hparams.indexer_top_k / ratio);
+                    // On integrated Vulkan GPUs a dense mask still scans the entire
+                    // history. Keep the dense path for short contexts and any masks
+                    // whose visibility is not fully described by the causal pools.
+                    auto * dev = model.dev_layer(il);
+                    if (dev && cparams.flash_attn && cparams.fused_kv_rows && cparams.offload_kqv &&
+                            cparams.n_seq_max == 1 && cparams.causal_attn && !hparams.use_alibi &&
+                            !ubatch.attn_scope && !ubatch.embd && n_head == 8 && n_kv == 1 && head_dim == 256 &&
+                            mask->ne[0] > GGML_PAD(hparams.indexer_top_k + ratio, 256) &&
+                            ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
+                            std::strncmp(ggml_backend_dev_name(dev), "Vulkan", 6) == 0) {
+                        auto * ids = qsa->selected_rows(ctx0, picks, score, GGML_TYPE_I32, mask->ne[0]);
+                        auto * sel = qsa->selected_rows(ctx0, picks, score, mask->type, mask->ne[0]);
+                        if (ggml_backend_dev_supports_op(dev, ids) && ggml_backend_dev_supports_op(dev, sel)) {
+                            kv_rows = ids;
+                            mask = ggml_reshape_4d(ctx0, sel, sel->ne[0], 1, 1, n_tokens);
+                            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, ids, il});
+                            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel, il});
+                        }
+                    }
+                    if (!kv_rows) {
+                        mask = ggml_top_k_mask(ctx0, mask, picks, score, qsa->members, qsa->tail);
+                    }
                     cb(mask, "kq_mask_qsa", il);
                 }
             }
             cur = build_attn_mha(q, cache->get_k(ctx0, il), cache->get_v(ctx0, il), mask,
-                    nullptr, nullptr, nullptr, nullptr, nullptr, 0, scale, il);
+                    kv_rows, nullptr, nullptr, nullptr, nullptr, 0, scale, il);
             cb(cur, "kqv_out", il);
         }
         if (layer.wqkv_gate) {
