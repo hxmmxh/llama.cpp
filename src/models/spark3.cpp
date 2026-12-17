@@ -475,13 +475,6 @@ ggml_tensor * qsa_scores(ggml_context * ctx, ggml_backend_dev_t device, ggml_ten
     return ggml_add(ctx, score, ggml_cast(ctx, visible, GGML_TYPE_F32));
 }
 
-#ifdef _WIN32
-bool spark3_arc140t(ggml_backend_dev_t dev) {
-    return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
-           std::strncmp(ggml_backend_dev_name(dev), "Vulkan", 6) == 0 &&
-           std::strstr(ggml_backend_dev_description(dev), "Arc(TM) 140T GPU");
-}
-#endif
 } // namespace
 
 llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
@@ -593,7 +586,7 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
             if (!trim) {
                 return x;
             }
-            // Give sliced masks and indices aligned storage for Vulkan.
+            // Give sliced masks and indices aligned storage.
             return ggml_cont(ctx0, ggml_view_2d(ctx0, x, x->ne[0], 1, x->nb[1], (n_tokens - 1) * x->nb[1]));
         };
         if (trim) {
@@ -710,16 +703,13 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                     auto * tail = query_rows(qsa->tail);
                     auto * score = qsa_scores(ctx0, model.dev_layer(il), iq, pooled[hparams.kv_source(il)], visible);
                     auto * picks = ggml_top_k(ctx0, score, hparams.indexer_top_k / ratio);
-                    // On integrated Vulkan GPUs a dense mask still scans the entire
-                    // history. Keep the dense path for short contexts and any masks
-                    // whose visibility is not fully described by the causal pools.
+                    // Use row lists only when they shorten the scan and the causal
+                    // pools fully describe which keys are visible.
                     auto * dev = model.dev_layer(il);
                     if (dev && cparams.flash_attn && cparams.fused_kv_rows && cparams.offload_kqv &&
                             cparams.n_seq_max == 1 && cparams.causal_attn && !hparams.use_alibi &&
                             !ubatch.attn_scope && !ubatch.embd && n_head == 8 && n_kv == 1 && head_dim == 256 &&
-                            mask->ne[0] > GGML_PAD(hparams.indexer_top_k + ratio, 256) &&
-                            ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
-                            std::strncmp(ggml_backend_dev_name(dev), "Vulkan", 6) == 0) {
+                            mask->ne[0] > GGML_PAD(hparams.indexer_top_k + ratio, 256)) {
                         auto * ids = qsa->selected_rows(ctx0, picks, score, tail, GGML_TYPE_I32, mask->ne[0]);
                         auto * sel = qsa->selected_rows(ctx0, picks, score, tail, mask->type, mask->ne[0]);
                         if (ggml_backend_dev_supports_op(dev, ids) && ggml_backend_dev_supports_op(dev, sel)) {
@@ -737,14 +727,12 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
             }
             auto * keys = cache->get_k(ctx0, il);
             auto * values = cache->get_v(ctx0, il);
-#ifdef _WIN32
-            // One stream per token lets the eight query heads share the same KV tile.
+            // One stream per token keeps its mask row while all streams read the same KV cache.
             if (swa && n_queries == 512 && hparams.n_swa == 512 && n_layer == 32 && hparams.n_embd == 2048 &&
                     n_head == 8 && n_kv == 1 && head_dim == 256 &&
                     cparams.flash_attn && cparams.offload_kqv && cparams.n_seq_max == 1 && !cparams.cb_eval && !cparams.training &&
                     keys->type == GGML_TYPE_F16 && values->type == GGML_TYPE_F16 && keys->ne[2] == 1024 &&
-                    keys->ne[3] == 1 && values->ne[3] == 1 && mask->ne[0] == 1024 &&
-                    spark3_arc140t(model.dev_layer(il))) {
+                    keys->ne[3] == 1 && values->ne[3] == 1 && mask->ne[0] == 1024) {
                 const auto broadcast = [&](ggml_tensor * x) {
                     return ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], x->ne[2], n_queries, x->nb[1], x->nb[2], 0, 0);
                 };
@@ -752,7 +740,6 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                 values = broadcast(values);
                 mask = ggml_reshape_4d(ctx0, mask, mask->ne[0], 1, 1, n_queries);
             }
-#endif
             cur = build_attn_mha(q, keys, values, mask,
                     kv_rows, nullptr, nullptr, nullptr, nullptr, 0, scale, il);
             cb(cur, "kqv_out", il);
