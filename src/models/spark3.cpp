@@ -811,7 +811,25 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                     cb(mask, "kq_mask_qsa", il);
                 }
             }
-            cur = build_attn_mha(q, cache->get_k(ctx0, il), cache->get_v(ctx0, il), mask,
+            auto * keys = cache->get_k(ctx0, il);
+            auto * values = cache->get_v(ctx0, il);
+#ifdef _WIN32
+            // One stream per token lets the eight query heads share the same KV tile.
+            if (swa && n_queries == 512 && hparams.n_swa == 512 && n_layer == 32 && hparams.n_embd == 2048 &&
+                    n_head == 8 && n_kv == 1 && head_dim == 256 &&
+                    cparams.flash_attn && cparams.offload_kqv && cparams.n_seq_max == 1 && !cparams.cb_eval && !cparams.training &&
+                    keys->type == GGML_TYPE_F16 && values->type == GGML_TYPE_F16 && keys->ne[2] == 1024 &&
+                    keys->ne[3] == 1 && values->ne[3] == 1 && mask->ne[0] == 1024 &&
+                    spark3_arc140t(model.dev_layer(il))) {
+                const auto broadcast = [&](ggml_tensor * x) {
+                    return ggml_view_4d(ctx0, x, x->ne[0], x->ne[1], x->ne[2], n_queries, x->nb[1], x->nb[2], 0, 0);
+                };
+                keys = broadcast(keys);
+                values = broadcast(values);
+                mask = ggml_reshape_4d(ctx0, mask, mask->ne[0], 1, 1, n_queries);
+            }
+#endif
+            cur = build_attn_mha(q, keys, values, mask,
                     kv_rows, nullptr, nullptr, nullptr, nullptr, 0, scale, il);
             cb(cur, "kqv_out", il);
         }
