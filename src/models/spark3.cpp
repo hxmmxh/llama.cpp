@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <limits>
 #include <numeric>
 #include <stdexcept>
 
@@ -476,88 +475,13 @@ ggml_tensor * qsa_scores(ggml_context * ctx, ggml_backend_dev_t device, ggml_ten
     return ggml_add(ctx, score, ggml_cast(ctx, visible, GGML_TYPE_F32));
 }
 
+#ifdef _WIN32
 bool spark3_arc140t(ggml_backend_dev_t dev) {
     return dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
            std::strncmp(ggml_backend_dev_name(dev), "Vulkan", 6) == 0 &&
            std::strstr(ggml_backend_dev_description(dev), "Arc(TM) 140T GPU");
 }
-
-// K=1024 selects with Vulkan radix. Its tie order is lane first, then iteration.
-// Lay out consecutive block IDs in that order. The first 512 IDs are sentinels.
-ggml_tensor * spark3_radix_blocks(ggml_context * ctx, ggml_tensor * score) {
-    constexpr int64_t lanes = 1024;
-    constexpr int64_t k = 512;
-    const int64_t blocks = score->ne[0], queries = score->ne[1];
-    const int64_t width = GGML_PAD(k + blocks, lanes);
-    const auto pad = [&](int64_t n, float value) {
-        return ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, queries), value);
-    };
-    auto * padded = ggml_concat(ctx, pad(k, INFINITY), score, 0);
-    if (width > k + blocks) {
-        padded = ggml_concat(ctx, padded, pad(width - k - blocks, -INFINITY), 0);
-    }
-    auto * rows = ggml_reshape_3d(ctx, padded, width / lanes, lanes, queries);
-    auto * interleaved = ggml_cont_2d(ctx, ggml_permute(ctx, rows, 1, 0, 2, 3), width, queries);
-    auto * wide = ggml_top_k(ctx, interleaved, lanes);
-
-    // Undo the transpose: original ID = lane * stride + iteration - k.
-    const float stride = float(width / lanes);
-    auto * idx = ggml_cast(ctx, wide, GGML_TYPE_F32);
-    auto * col = ggml_floor(ctx, ggml_scale(ctx, idx, 1.0f / lanes));
-    auto * ids = ggml_add(ctx, ggml_scale_bias(ctx, idx, stride, -k), ggml_scale(ctx, col, float(1 - width)));
-
-    // Compact by ID only. The 512 real IDs are nonnegative and all sentinels are negative.
-    auto * keep = ggml_top_k(ctx, ids, k);
-    auto * result = ggml_get_rows(ctx, ggml_reshape_3d(ctx, ids, 1, lanes, queries), keep);
-    return ggml_cast(ctx, ggml_reshape_2d(ctx, result, k, queries), GGML_TYPE_I32);
-}
-
-// Resolve cutoff ties by block order without perturbing close but unequal scores.
-ggml_tensor * spark3_top_blocks(ggml_context * ctx, ggml_backend_dev_t device, ggml_tensor * score, int64_t k,
-                                bool offload_kqv) {
-    const int64_t blocks = score->ne[0], queries = score->ne[1];
-    if (k == blocks) {
-        return ggml_top_k(ctx, score, k);
-    }
-    // The Arc 140T Vulkan N-ary selector keeps earlier columns on cutoff ties
-    // for K=512. The fused indexer accumulates from +0 with positive weights.
-    // Radix selection needs an explicit permutation to preserve those ties.
-    if (offload_kqv && k == 512 && blocks <= 65536 && score->op == GGML_OP_LIGHTNING_INDEXER &&
-            spark3_arc140t(device) && !getenv("LLAMA_SPARK3_DISABLE_SINGLE_TOP_K")) {
-        if (((queries == 512 && blocks >= 4096) || (queries == 1 && blocks >= 8192)) &&
-                blocks <= 16384 && !getenv("LLAMA_SPARK3_DISABLE_RADIX")) {
-            return spark3_radix_blocks(ctx, score);
-        }
-        auto * picks = ggml_top_k(ctx, score, k);
-        if (ggml_backend_dev_supports_op(device, picks)) {
-            return picks;
-        }
-    }
-    // Visible scores are nonnegative. Map -inf to -1 so two hidden
-    // blocks compare equal when fewer than k blocks are visible.
-    auto * finite = ggml_clamp(ctx, score, -1.0f, std::numeric_limits<float>::max());
-    auto * rows = ggml_reshape_3d(ctx, finite, 1, blocks, queries);
-    ggml_tensor * delta = nullptr;
-    if (device && blocks > 2048) {
-        // Avoid sorting the whole history. The minimum of an unordered
-        // top-k is the same cutoff for every choice among tied blocks.
-        auto * picks = ggml_top_k(ctx, score, k);
-        auto * values = ggml_reshape_2d(ctx, ggml_get_rows(ctx, rows, picks), k, queries);
-        auto * neg_min = ggml_pool_1d(ctx, ggml_scale(ctx, values, -1.0f), GGML_OP_POOL_MAX, k, k, 0);
-        if (ggml_backend_dev_supports_op(device, neg_min)) {
-            delta = ggml_add(ctx, finite, neg_min);
-        }
-    }
-    if (!delta) {
-        auto * sorted = ggml_argsort(ctx, score, GGML_SORT_ORDER_DESC);
-        auto * kth = ggml_view_2d(ctx, sorted, 1, queries, sorted->nb[1], (k - 1) * sorted->nb[0]);
-        auto * threshold = ggml_get_rows(ctx, rows, kth);
-        delta = ggml_sub(ctx, finite, ggml_reshape_2d(ctx, threshold, 1, queries));
-    }
-    auto * groups = ggml_sgn(ctx, delta);
-    auto * order = ggml_arange(ctx, 0, blocks, 1);
-    return ggml_top_k(ctx, ggml_sub(ctx, ggml_scale(ctx, groups, blocks), order), k);
-}
+#endif
 } // namespace
 
 llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
@@ -785,7 +709,7 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                     auto * visible = query_rows(qsa->visible);
                     auto * tail = query_rows(qsa->tail);
                     auto * score = qsa_scores(ctx0, model.dev_layer(il), iq, pooled[hparams.kv_source(il)], visible);
-                    auto * picks = spark3_top_blocks(ctx0, model.dev_layer(il), score, hparams.indexer_top_k / ratio, cparams.offload_kqv);
+                    auto * picks = ggml_top_k(ctx0, score, hparams.indexer_top_k / ratio);
                     // On integrated Vulkan GPUs a dense mask still scans the entire
                     // history. Keep the dense path for short contexts and any masks
                     // whose visibility is not fully described by the causal pools.
