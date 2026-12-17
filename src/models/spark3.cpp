@@ -784,7 +784,7 @@ llama_model_spark3::graph::graph(const llm_graph_params & params) : llm_graph_co
                 layer.ffn_gate, nullptr,
                 layer.ffn_down, nullptr,
                 nullptr,
-                LLM_FFN_GELU_ERF, LLM_FFN_PAR, il);
+                LLM_FFN_GELU, LLM_FFN_PAR, il);
         inp = build_cvec(ggml_add(ctx0, ffn_inp, cur), il);
         cb(inp, "l_out", il);
     }

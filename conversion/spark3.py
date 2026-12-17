@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Callable, Iterable
+from collections.abc import Callable, Iterable
+from typing import TYPE_CHECKING
 
 from .base import ModelBase, TextModel, gguf
 
@@ -121,13 +122,18 @@ class Spark3Model(TextModel):
             for i, kind in enumerate(self.layer_types):
                 if kind == "sliding_attention":
                     continue
-                names = ["indexer.index_qk_proj", "index_q_norm"]
-                if i not in self.kv_consumers:
-                    names.append("index_k_norm")
-                for name in names:
-                    key = f"model.layers.{i}.self_attn.{name}.weight"
-                    if key not in self.model_tensors:
-                        raise ValueError(f"Spark3 QSA layer {i} requires {key}")
+                prefix = f"model.layers.{i}.self_attn."
+                fused = prefix + "indexer.index_qk_proj.weight" in self.model_tensors
+                split = prefix + "index_q_proj.weight" in self.model_tensors
+                if fused == split:
+                    raise ValueError(f"Spark3 QSA layer {i} requires either fused QK or separate projections")
+                for axis in ("q",) if i in self.kv_consumers else ("q", "k"):
+                    if split and prefix + f"index_{axis}_proj.weight" not in self.model_tensors:
+                        raise ValueError(f"Missing Spark3 QSA {axis} projection in layer {i}")
+                    scale = prefix + f"index_{axis}_norm.weight"
+                    offset = prefix + f"indexer.{axis}_norm"
+                    if (scale in self.model_tensors) == (offset in self.model_tensors):
+                        raise ValueError(f"Spark3 QSA layer {i} requires exactly one of {scale} and {offset}")
 
         if not hparams.get("tie_word_embeddings", False) and "lm_head.weight" not in self.model_tensors:
             raise ValueError("Spark3 untied checkpoint requires lm_head.weight")
@@ -142,6 +148,23 @@ class Spark3Model(TextModel):
         if name.startswith("draft_model.") or name.endswith("rotary_emb.inv_freq"):
             return None
 
+        # Hulk2 checkpoints keep the native decoder and packed MLP layout.
+        if name == "language_model.embedding.word_embeddings.weight":
+            name = "model.embed_tokens.weight"
+        elif name == "language_model.output_layer.weight":
+            name = "lm_head.weight"
+        elif name == "language_model.decoder.final_layernorm.weight":
+            name = "model.norm.weight"
+        elif name.startswith("language_model.decoder.layers."):
+            name = name.replace("language_model.decoder.", "model.", 1)
+            name = name.replace(".pre_mlp_layernorm.", ".post_attention_layernorm.")
+            name = name.replace(".self_attention.", ".self_attn.")
+            name = name.replace(".self_attn.gate_proj.", ".self_attn.g_proj.")
+            name = name.replace(".qsa_indexer.", ".indexer.")
+
+        name = name.replace(".mlp.linear_fc2.", ".mlp.down_proj.")
+        name = name.replace(".self_attn.indexer.linear_q.", ".self_attn.index_q_proj.")
+        name = name.replace(".self_attn.indexer.linear_k.", ".self_attn.index_k_proj.")
         # Normalize Spark3 HF names before validation and the shared GGUF name mapping.
         name = name.replace(".self_attn.q_down_proj.", ".self_attn.q_a_proj.")
         name = name.replace(".self_attn.q_up_proj.", ".self_attn.q_b_proj.")
@@ -175,6 +198,17 @@ class Spark3Model(TextModel):
             writer.add_rope_dimension_sections([*self.mrope_section, 0])
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.endswith(".mlp.linear_fc1.weight"):
+            width = self.hparams["intermediate_size"]
+            if tuple(data_torch.shape) != (2 * width, self.hparams["hidden_size"]):
+                raise ValueError(f"Invalid Spark3 packed MLP shape for {name}")
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.FFN_GATE, bid, ".weight"), data_torch[:width]
+            yield self.format_tensor_name(gguf.MODEL_TENSOR.FFN_UP, bid, ".weight"), data_torch[width:]
+            return
+        if name.endswith((".indexer.q_norm", ".indexer.k_norm")):
+            # Native QSA norms store an FP32 offset. GGUF stores the absolute scale.
+            name = name.replace(".indexer.", ".index_") + ".weight"
+            data_torch = data_torch.float() + 1.0
         if name.endswith(".self_attn.q_k_v_proj.weight"):
             q_dim = self.hparams["num_attention_heads"] * self.hparams["head_dim"]
             kv_dim = self.hparams["num_key_value_heads"] * self.hparams["head_dim"]
@@ -197,7 +231,7 @@ class Spark3Model(TextModel):
                 yield self.format_tensor_name(gguf.MODEL_TENSOR.INDEXER_K_PROJ, bid, ".weight"), data_torch[n_q:]
             return
         if bid in self.kv_consumers and name.endswith((
-            ".self_attn.index_k_norm.weight", ".self_attn.k_proj.weight", ".self_attn.v_proj.weight",
+            ".self_attn.index_k_norm.weight", ".self_attn.index_k_proj.weight", ".self_attn.k_proj.weight", ".self_attn.v_proj.weight",
         )):
             return
         if name == "lm_head.weight" and self.hparams.get("tie_word_embeddings", False):
