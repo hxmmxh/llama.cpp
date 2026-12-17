@@ -1197,6 +1197,52 @@ static void test_spark3_qsa_selection(llama_model * model, const std::vector<lla
     GGML_ASSERT(checked == 2);
 }
 
+// A 16x18 image wraps the 256-cell SWA cache. The next text position is
+// 18, but the window must include the preceding 31 patches in raster order.
+static void test_spark3_image_swa(llama_model * model, llama_token token) {
+    int seen = 0;
+    auto params = llama_context_default_params();
+    params.n_ctx = 512;
+    params.n_ubatch = 64;
+    params.swa_full = false;
+    params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    params.cb_eval_user_data = &seen;
+    params.cb_eval = [](ggml_tensor * t, bool ask, void * data) {
+        if (strcmp(t->name, "kq_soft_max-0")) {
+            return false;
+        }
+        if (ask) {
+            return true;
+        }
+        auto & count = *static_cast<int *>(data);
+        auto * mask = t->src[1];
+        GGML_ASSERT(mask->type == GGML_TYPE_F32 && mask->ne[0] == 256);
+        std::vector<float> rows(ggml_nelements(mask));
+        ggml_backend_tensor_get(mask, rows.data(), 0, ggml_nbytes(mask));
+        for (int64_t i = 0; i < mask->ne[1]; ++i, ++count) {
+            for (int j = 0; j < 256; ++j) {
+                const bool visible = (count - j + 256) % 256 < std::min(32, count + 1);
+                GGML_ASSERT(rows[i*256 + j] == (visible ? 0.0f : -INFINITY));
+            }
+        }
+        return true;
+    };
+    llama_context_ptr ctx(llama_init_from_model(model, params));
+    GGML_ASSERT(ctx);
+    common_batch batch(ctx.get());
+    std::vector<float> patch(llama_model_n_embd_inp(model), 0.1f);
+    for (int i = 0; i < 288; ++i) {
+        const llama_pos pos[] = { 0, i / 18, i % 18, 0 };
+        batch.add_embd({ patch.data(), 1, patch.size() }, pos, 0, false);
+    }
+    GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    batch.clear();
+    batch.add(token, 18, 0, true);
+    GGML_ASSERT(llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+    llama_synchronize(ctx.get());
+    GGML_ASSERT(seen == 289);
+}
+
 // The last CED ubatch has three queries and a partial four-token pool.
 static void test_spark3_tail_query(llama_model * model, const std::vector<llama_token> & tokens) {
     auto params = llama_context_default_params();
@@ -1767,6 +1813,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             gguf_set_val_u32(sparse.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), 8);
                             auto model = get_model(sparse.get(), nullptr, seed, stdev, dc.devs, dc.split_mode);
                             test_spark3_qsa_selection(model.get(), tokens);
+                            test_spark3_image_swa(model.get(), tokens[0]);
                             test_spark3_tail_query(model.get(), tokens);
                             test_spark3_pool_cache(model.get(), tokens);
                         }

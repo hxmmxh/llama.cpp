@@ -1062,6 +1062,34 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
             return { };
         }
 
+        // Spark3 slides over tokens, not M-RoPE time steps. Protect the last
+        // window even when only part of an image still fits in it.
+        std::unordered_map<llama_seq_id, std::vector<bool>> image_keep;
+        const bool token_window = model.arch == LLM_ARCH_SPARK3 && n_swa && hparams.use_mrope() &&
+                                  cells.get_used() + n_tokens > cells.size();
+        const auto masked = [&](llama_seq_id id, uint32_t idx) {
+            if (token_window) {
+                if (n_swa == 1) {
+                    return true;
+                }
+                auto [it, inserted] = image_keep.try_emplace(id);
+                auto & keep = it->second;
+                if (inserted) {
+                    const auto tail = cells.seq_multimodal_tail(id, n_swa - 1);
+                    if (!tail.empty()) {
+                        keep.resize(cells.size());
+                        for (auto cell : tail) {
+                            keep[cell] = true;
+                        }
+                    }
+                }
+                if (!keep.empty()) {
+                    return !keep[idx];
+                }
+            }
+            return llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(idx), cells.seq_pos_max(id) + 1);
+        };
+
         uint32_t n_tested = 0;
 
         // for continuous slots, we test that all tokens in the ubatch fit, starting from the current head
@@ -1095,32 +1123,12 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
                 bool can_use = cells.is_empty(idx);
 
                 if (!can_use && cells.seq_count(idx) == 1) {
-                    const llama_pos pos_cell = cells.pos_get(idx);
-
-                    // (disabled) causal mask
-                    // note: it's better to purge any "future" tokens beforehand
-                    //if (cells.seq_has(idx, seq_id)) {
-                    //    can_use = pos_cell >= pos;
-                    //}
-
-                    if (!can_use) {
-                        const llama_seq_id seq_id_cell = cells.seq_get(idx);
-
-                        // SWA mask
-                        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
-                            can_use = true;
-                        }
-                    }
+                    can_use = masked(cells.seq_get(idx), idx);
                 } else if (!can_use && n_swa > 0 && swa_type != LLAMA_SWA_TYPE_NONE) {
-                    const llama_pos pos_cell = cells.pos_get(idx);
-                    const auto &    seq_set  = cells.seq_get_all(idx);
-
-                    // SWA mask
+                    const auto & seq_set = cells.seq_get_all(idx);
                     can_use = true;
-
-                    for (uint32_t seq_id_cell = 0; seq_id_cell < LLAMA_MAX_SEQ; ++seq_id_cell) {
-                        if (seq_set.test(seq_id_cell) &&
-                            !llama_hparams::is_masked_swa(n_swa, swa_type, pos_cell, cells.seq_pos_max(seq_id_cell) + 1)) {
+                    for (uint32_t id = 0; id < LLAMA_MAX_SEQ; ++id) {
+                        if (seq_set.test(id) && !masked(id, idx)) {
                             can_use = false;
                             break;
                         }
@@ -1193,7 +1201,10 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
             if (!cells.is_empty(idx)) {
                 // the cell can be shared by several sequences (see find_slot)
                 const auto &    seq_set = cells.seq_get_all(idx);
-                const llama_pos pos     = cells.pos_get(idx);
+                // Evicting one patch must not purge the rest of the same image.
+                const bool patch = model.arch == LLM_ARCH_SPARK3 && n_swa && hparams.use_mrope() &&
+                                   cells.ext_get(idx).tok == LLAMA_TOKEN_NULL;
+                const llama_pos pos = cells.pos_get(idx) - (patch ? 1 : 0);
 
                 for (uint32_t seq_id = 0; seq_id < LLAMA_MAX_SEQ; ++seq_id) {
                     if (seq_set.test(seq_id)) {

@@ -177,19 +177,24 @@ struct spark3_tail : llm_graph_input_i {
             params.cparams.n_seq_max != 1 || !u.token || u.embd || u.seq_id[0][0] != 0) {
             return true;
         }
+        const auto * full = params.model->hparams.indexer_kpool ?
+            static_cast<const llama_kv_cache_dsa_iswa_context *>(params.mctx)->get_dsa()->get_mla() :
+            static_cast<const llama_kv_cache_iswa_context *>(params.mctx)->get_base();
+        const auto & history = full->get_cells(0).seq_pos_get(0);
         if (u.pos[0] == 0) {
-            // After a deep rollback SWA can be empty while full KV still
-            // holds a prefix. Automatic positions then restart at zero.
-            const auto * full = params.model->hparams.indexer_kpool ?
-                static_cast<const llama_kv_cache_dsa_iswa_context *>(params.mctx)->get_dsa()->get_mla() :
-                static_cast<const llama_kv_cache_iswa_context *>(params.mctx)->get_base();
-            return full->get_cells(0).seq_n_cells(0) == u.n_tokens;
+            // Automatic positions restart at zero if a rollback emptied only SWA.
+            return history.size() == u.n_tokens;
         }
+        // An image spans many cells at one time position. Compare the required
+        // suffix with the full cache instead of assuming contiguous time IDs.
         const auto & positions = swa->get_cells(0).seq_pos_get(0);
-        const llama_pos first = std::max(0, u.pos[0] - int32_t(params.model->hparams.n_swa) + 1);
-        auto it = positions.lower_bound({ first, 0 });
-        for (llama_pos pos = first; pos < u.pos[0]; ++pos, ++it) {
-            if (it == positions.end() || it->first != pos) {
+        auto it = positions.lower_bound({u.pos[0], 0});
+        auto ref = history.lower_bound({u.pos[0], 0});
+        for (uint32_t i = 1; i < params.model->hparams.n_swa; ++i) {
+            if (ref == history.begin()) {
+                return u.pos[0] < int32_t(i);
+            }
+            if (it == positions.begin() || (--it)->first != (--ref)->first) {
                 return false;
             }
         }
@@ -364,9 +369,55 @@ struct spark3_input : llm_graph_input_i {
         return rows;
     }
 
+    // M-RoPE compresses the time axis of an image. Count individual patches
+    // for the causal sliding window, including images split across ubatches.
+    void set_image_window(const llama_ubatch * batch) const {
+        auto * mask = swa.self_attn_mask.raw;
+        if (!mask->buffer || !batch->is_pos_2d() || !swa.cparams.causal_attn) {
+            return;
+        }
+        const size_t window = swa.hparams.n_swa;
+        for (uint32_t s = 0; s < batch->n_seqs_unq; ++s) {
+            const auto id = batch->seq_id_unq[s];
+            const auto & cells = swa.mctx->get_cells(id);
+            if (cells.seq_n_cells(id) <= window) {
+                continue;
+            }
+            const auto order = cells.seq_multimodal_tail(id, window + batch->n_tokens - 1);
+            if (order.empty()) {
+                continue;
+            }
+            const auto fill = [&](auto * data, auto drop) {
+                size_t end = order.size();
+                for (int64_t i = batch->n_tokens - 1; i >= 0; --i) {
+                    const auto * ids = batch->seq_id[i];
+                    if (std::find(ids, ids + batch->n_seq_id[i], id) == ids + batch->n_seq_id[i]) {
+                        continue;
+                    }
+                    GGML_ASSERT(end > 0);
+                    // Shared queries have identical histories, so only write the row once.
+                    if (ids[0] == id) {
+                        auto * row = data + i * mask->ne[0];
+                        std::fill_n(row, mask->ne[0], drop);
+                        for (size_t j = end - std::min(end, window); j < end; ++j) {
+                            row[order[j]] = 0;
+                        }
+                    }
+                    --end;
+                }
+            };
+            if (mask->type == GGML_TYPE_F16) {
+                fill(static_cast<ggml_fp16_t *>(mask->data), ggml_fp32_to_fp16(-INFINITY));
+            } else {
+                fill(static_cast<float *>(mask->data), -INFINITY);
+            }
+        }
+    }
+
     void set_input(const llama_ubatch * batch) override {
         full.set_input(batch);
         swa.set_input(batch);
+        set_image_window(batch);
         index->set_input_k_idxs(index_idxs, batch);
         if (pool_rows) {
             std::vector<int32_t> rows(pool_rows->ne[0]);

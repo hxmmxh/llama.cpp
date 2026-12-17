@@ -480,6 +480,7 @@ MMPROJ_MODEL_MAP: dict[str, str] = {
     "RADIOModel": "nemotron",
     "Sarashina2VisionForCausalLM": "sarashina2",
     "SmolVLMForConditionalGeneration": "smolvlm",
+    "Spark3ForCausalLM": "spark3",
     "StepVLForConditionalGeneration": "step3",
     "Step3p7ForConditionalGeneration": "step3",
     "UltravoxModel": "ultravox",

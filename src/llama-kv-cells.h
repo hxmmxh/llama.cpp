@@ -392,6 +392,36 @@ public:
         return seq_pos[seq_id];
     }
 
+    // Return the last n cells in token order if this suffix includes embeddings.
+    // An image can wrap around the cache, so sort equal time positions by (y, x).
+    std::vector<uint32_t> seq_multimodal_tail(llama_seq_id seq_id, size_t n) const {
+        const auto & entries = seq_pos_get(seq_id);
+        auto first = entries.end();
+        bool has_image = false;
+        for (size_t i = 0; i < n && first != entries.begin(); ++i) {
+            --first;
+            has_image |= ext[first->second].tok == LLAMA_TOKEN_NULL;
+        }
+        if (!has_image) {
+            return {};
+        }
+        first = entries.lower_bound({first->first, 0});
+        std::vector<uint32_t> order;
+        for (; first != entries.end(); ++first) {
+            order.push_back(first->second);
+        }
+        const auto earlier = [&](uint32_t a, uint32_t b) {
+            return pos[a] != pos[b] ? pos[a] < pos[b] : ext[b].is_2d_gt(ext[a].x, ext[a].y);
+        };
+        if (!std::is_sorted(order.begin(), order.end(), earlier)) {
+            std::sort(order.begin(), order.end(), earlier);
+        }
+        if (order.size() > n) {
+            order.erase(order.begin(), order.end() - n);
+        }
+        return order;
+    }
+
     // the token of the cell of sequence seq_id at the largest position <= p
     // when several cells share that position, the one with the highest index wins
     // return LLAMA_TOKEN_NULL if the sequence has no cell at or before p

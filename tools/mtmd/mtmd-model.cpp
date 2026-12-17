@@ -674,6 +674,22 @@ struct mtmd_model_loader {
                         hparams.image_resize_algo = RESIZE_ALGO_BILINEAR;
                         get_u32(KEY_PROJ_SCALE_FACTOR, hparams.n_merge, false);
                     } break;
+                case PROJECTOR_TYPE_SPARK3:
+                    {
+                        hparams.ffn_op = FFN_GELU_ERF;
+                        log_ffn_op = "gelu_erf";
+                        hparams.image_resize_algo = RESIZE_ALGO_BICUBIC;
+                        hparams.image_resize_pad = PAD_NONE;
+                        hparams.image_round_half_even = true;
+                        get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge);
+                        if (hparams.n_merge != 2) {
+                            throw std::runtime_error("Spark3 requires spatial_merge_size = 2");
+                        }
+                        get_u32(KEY_IMAGE_MIN_PIXELS, hparams.image_min_pixels);
+                        get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels);
+                        hparams.set_limit_image_tokens();
+                        hparams.set_default_max_patches();
+                    } break;
                 case PROJECTOR_TYPE_QWEN2VL:
                 case PROJECTOR_TYPE_QWEN25VL:
                 case PROJECTOR_TYPE_QWEN3VL:
@@ -2148,6 +2164,7 @@ struct mtmd_model_loader {
                     model.mm_1_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "weight"));
                     model.mm_1_b = get_tensor(mtmd_format(TN_LLAVA_PROJ, 2, "bias"));
                 } break;
+            case PROJECTOR_TYPE_SPARK3:
             case PROJECTOR_TYPE_QWEN3VL:
                 {
                     model.mm_0_w = get_tensor(mtmd_format(TN_LLAVA_PROJ, 0, "weight"));
@@ -4987,6 +5004,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
     switch (proj) {
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
+        case PROJECTOR_TYPE_SPARK3:
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_MAGEVL:
         case PROJECTOR_TYPE_SENSENOVA_U1:
@@ -5024,6 +5042,7 @@ int mtmd_model::n_output_tokens_y(const mtmd_image_f32 * img) const {
     switch (proj) {
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
+        case PROJECTOR_TYPE_SPARK3:
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_MAGEVL:
         case PROJECTOR_TYPE_SENSENOVA_U1:
@@ -5132,6 +5151,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
             } break;
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
+        case PROJECTOR_TYPE_SPARK3:
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_MAGEVL:
         case PROJECTOR_TYPE_SENSENOVA_U1:
@@ -5522,6 +5542,7 @@ int mtmd_model::n_mmproj_embd() const {
         case PROJECTOR_TYPE_QWEN3VL:
             // main path + deepstack paths
             return mm_1_b->ne[0] * (1 + n_deepstack_layers);
+        case PROJECTOR_TYPE_SPARK3:
         case PROJECTOR_TYPE_LING3VL:
             return mm_1_b->ne[0];
         case PROJECTOR_TYPE_MIMOVL:
@@ -5652,6 +5673,7 @@ int mtmd_model::n_temporal_merge() const {
     switch (proj_type) {
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
+        case PROJECTOR_TYPE_SPARK3:
         case PROJECTOR_TYPE_QWEN3VL:
         case PROJECTOR_TYPE_LFM3VL:
         case PROJECTOR_TYPE_NEMOTRON_OMNI:

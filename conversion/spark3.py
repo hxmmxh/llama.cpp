@@ -4,7 +4,8 @@ import math
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
-from .base import ModelBase, TextModel, gguf
+from .base import MmprojModel, ModelBase, TextModel, gguf
+from .qwen3vl import Qwen3VLVisionModel
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -238,4 +239,70 @@ class Spark3Model(TextModel):
             return
         if name.endswith(".self_attn.g_proj.weight") and not self.hparams.get("headwise_attn_output_gate", True):
             return
+        yield from super().modify_tensors(data_torch, name, bid)
+
+
+@ModelBase.register("Spark3ForCausalLM")
+class Spark3VisionModel(Qwen3VLVisionModel):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        cfg = self.hparams_vision
+        if not cfg:
+            raise ValueError("Spark3 requires vision_config for mmproj")
+        if cfg.get("temporal_patch_size", 2) != 2 or cfg.get("in_channels", 3) != 3 or cfg.get("spatial_merge_size", 2) != 2:
+            raise ValueError("Spark3 requires two RGB frames and a 2x2 spatial merge")
+        if cfg.get("rope_theta", 10000) != 10000 or cfg.get("rope_alpha", 1) != 1:
+            raise ValueError("Unsupported Spark3 vision RoPE scaling")
+        if cfg["num_heads"] <= 0 or cfg["hidden_size"] % (4 * cfg["num_heads"]) or cfg["out_hidden_size"] != self.n_embd_text:
+            raise ValueError("Invalid Spark3 vision head or output dimensions")
+        side = math.isqrt(cfg["num_position_embeddings"])
+        if not side or side * side != cfg["num_position_embeddings"] or tuple(cfg.get("base_grid") or (side, side)) != (side, side):
+            raise ValueError("Spark3 requires a square base position grid")
+        cfg["image_size"] = side * cfg["patch_size"]
+        self.preprocessor_config.setdefault("image_mean", [0.5] * 3)
+        self.preprocessor_config.setdefault("image_std", [0.5] * 3)
+
+    def set_gguf_parameters(self):
+        MmprojModel.set_gguf_parameters(self)
+        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.SPARK3)
+        self.gguf_writer.add_vision_spatial_merge_size(2)
+        self.gguf_writer.add_vision_attention_layernorm_eps(self.hparams.get("layer_norm_eps", 1e-6))
+        size = self.preprocessor_config.get("size", {})
+        self.gguf_writer.add_vision_min_pixels(self.preprocessor_config.get("min_pixels", size.get("shortest_edge", 56 * 56)))
+        self.gguf_writer.add_vision_max_pixels(self.preprocessor_config.get("max_pixels", size.get("longest_edge", 28 * 28 * 1280)))
+
+    @classmethod
+    def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
+        name, gen = item
+        name = name.removeprefix("model.")
+        if name.startswith("projector."):
+            name = name.replace("projector.", "visual.merger.", 1)
+        if name.startswith("visual.blocks.") and ".attn." not in name:
+            name = name.replace(".proj.", ".attn.proj.").replace(".qkv.", ".attn.qkv.")
+        if name in ("visual.patch_embed.weight", "visual.patch_embed.bias"):
+            name = name.replace("patch_embed.", "patch_embed.proj.")
+        if name == "visual.pos_embed":
+            name += ".weight"
+        name = name.replace(".mlp.0.", ".mlp.linear_fc1.").replace(".mlp.2.", ".mlp.linear_fc2.")
+        name = name.replace("visual.merger.mlp.", "visual.merger.")
+        return super().filter_tensors((name, gen))
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        cfg = self.hparams
+        dim = cfg["hidden_size"]
+        if name == "visual.patch_embed.proj.weight":
+            patch = cfg["patch_size"]
+            if tuple(data_torch.shape) != (dim, 3 * 2 * patch**2):
+                raise ValueError(f"Invalid Spark3 dual-frame patch projection: {data_torch.shape}")
+            data_torch = data_torch.reshape(dim, 3, 2, patch, patch)
+        elif name == "visual.pos_embed.weight":
+            data_torch = data_torch.reshape(cfg["num_position_embeddings"], dim)
+        elif ".attn.qkv." in name:
+            import torch
+
+            # Convert adjacent even/odd RoPE pairs to ggml's split halves for Q and K only.
+            heads = cfg["num_heads"]
+            qk = data_torch[:2 * dim].reshape(2, heads, dim // heads // 2, 2, *data_torch.shape[1:])
+            qk = qk.transpose(2, 3).reshape(2 * dim, *data_torch.shape[1:])
+            data_torch = torch.cat((qk, data_torch[2 * dim:]), dim=0)
         yield from super().modify_tensors(data_torch, name, bid)

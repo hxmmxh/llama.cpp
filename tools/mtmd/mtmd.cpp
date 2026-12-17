@@ -1117,6 +1117,12 @@ struct mtmd_context {
                         image_preproc = std::make_unique<mtmd_image_preprocessor_minicpmv>(models.v.get());
                     }
                 } break;
+            case PROJECTOR_TYPE_SPARK3:
+                {
+                    img_beg = "<｜vision▁start｜>";
+                    img_end = "<｜vision▁end｜>";
+                    image_preproc = std::make_unique<mtmd_image_preprocessor_lfm3vl>(models.v.get());
+                } break;
             case PROJECTOR_TYPE_QWEN3VL:
                 {
                     // <|vision_start|> ... (image embeddings) ... <|vision_end|>
