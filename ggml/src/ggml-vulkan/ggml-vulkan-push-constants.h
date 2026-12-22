@@ -652,6 +652,8 @@ struct vk_op_topk_radix_push_constants {
     uint32_t ncols;
     uint32_t k;
     uint32_t nrows;
+    uint32_t tile_width;
+    uint32_t ntiles;
     uint32_t n_tps;    // QSA only
     uint32_t n_blocks; // QSA only
     uint32_t n_stream; // QSA only

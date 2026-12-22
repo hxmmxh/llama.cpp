@@ -810,6 +810,7 @@ struct vk_device_struct {
     int32_t mmvq_mode;
 
     bool subgroup_size_control;
+    uint32_t max_compute_workgroup_subgroups = 0;
     uint32_t subgroup_min_size;
     uint32_t subgroup_max_size;
     bool subgroup_require_full_support;
@@ -1020,8 +1021,13 @@ struct vk_device_struct {
     vk_pipeline pipeline_argsort_f32[num_argsort_pipelines];
     vk_pipeline pipeline_argsort_large_f32[num_argsort_pipelines];
     vk_pipeline pipeline_topk_f32[num_topk_pipelines];
+    vk_pipeline pipeline_topk_short;
+    vk_pipeline pipeline_topk_select[3]; // 256, 512 or 1024 invocations
+    vk_pipeline pipeline_topk_tile[2];   // 256 or largest supported block
+    vk_pipeline pipeline_topk_merge[2];
     vk_pipeline pipeline_topk_radix_f32;
-    vk_pipeline pipeline_topk_radix_qsa; // qwen4 QSA indexer fusion (f16 mask)
+    vk_pipeline pipeline_topk_radix_qsa;     // qwen4 QSA indexer fusion (f16 mask)
+    vk_pipeline pipeline_topk_qsa_tile[2]; // 256 or largest supported block (QSA stage=TILE)
     vk_pipeline pipeline_sum_rows_f32;
     vk_pipeline pipeline_sum_rows_short_f32;
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;

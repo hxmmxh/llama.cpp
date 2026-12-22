@@ -2184,6 +2184,13 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
     }
 }
 
+// Both tournament implementations store one key/index pair per invocation.
+// QSA uses this device limit even when ordinary rows prefer another algorithm.
+static bool ggml_vk_topk_supports_block(const vk_device & device, uint32_t idx) {
+    return idx < num_topk_pipelines && idx <= device->max_workgroup_size_log2 &&
+           (1u << idx) * 2 * sizeof(uint32_t) <= device->properties.limits.maxComputeSharedMemorySize;
+}
+
 static constexpr uint32_t matmul_fp16_vector_width = 8;
 
 void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
@@ -4313,7 +4320,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     for (uint32_t i = 0; i < num_topk_pipelines; ++i) {
         const uint32_t BLOCK_SIZE = 1u << i;
         const uint32_t NCOLS_PADDED_LOG2 = i;
-        if (i <= device->max_workgroup_size_log2) {
+        if (ggml_vk_topk_supports_block(device, i)) {
             uint32_t nary_shmem = 2 * sizeof(int) * BLOCK_SIZE +
                                   sizeof(int) * device->subgroup_size +
                                   2 * sizeof(int) +
@@ -4321,24 +4328,61 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (device->subgroup_arithmetic && device->subgroup_require_full_support && device->subgroup_shuffle && device->subgroup_ballot &&
                 nary_shmem <= device->properties.limits.maxComputeSharedMemorySize) {
                 ggml_vk_create_pipeline2(device, device->pipeline_topk_f32[i], "topk_f32_"+std::to_string(i), topk_nary_search_f32_len, topk_nary_search_f32_data, "main", 2, sizeof(vk_op_topk_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, device->subgroup_size, device->subgroup_size_log2}, 1, true, true, device->subgroup_size);
-            } else if (2 * sizeof(int) * BLOCK_SIZE <= device->properties.limits.maxComputeSharedMemorySize) {
+            } else {
                 ggml_vk_create_pipeline2(device, device->pipeline_topk_f32[i], "topk_f32_"+std::to_string(i), topk_argsort_f32_len, topk_argsort_f32_data, "main", 2, sizeof(vk_op_topk_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, NCOLS_PADDED_LOG2}, 1, true);
             }
         }
     }
 
-    // large-k fallback: one workgroup per row, radix-select instead of a full sort. The QSA
-    // variant (spec constant 1) additionally gathers the qwen4 indexer input on the fly.
+    // The largest select pipeline fits in 16 KiB of shared memory.
+    // The prefix scans require full subgroups of the requested size.
+    const auto & limits = device->properties.limits;
+    const uint32_t sg = device->subgroup_size;
+    const uint32_t limit = std::min({ limits.maxComputeWorkGroupInvocations, limits.maxComputeWorkGroupSize[0],
+                                      sg * device->max_compute_workgroup_subgroups });
+    const bool topk_subgroups = device->subgroup_arithmetic && device->subgroup_require_full_support &&
+        device->subgroup_size_control && sg >= 8 && sg <= 128 &&
+        sg >= device->subgroup_min_size && sg <= device->subgroup_max_size && limit >= 128;
+
+    enum topk_stage : uint32_t { TOPK_ROW, TOPK_TILE, TOPK_MERGE };
+
+    if (topk_subgroups) {
+        ggml_vk_create_pipeline2(device, device->pipeline_topk_short, "topk_short", topk_short_len, topk_short_data,
+            "main", 2, 3*sizeof(uint32_t), {1, 1, 1}, {}, 1, true, true, sg);
+
+        auto create_select = [&](vk_pipeline & pipeline, const std::string & name, uint32_t size, topk_stage stage) {
+            ggml_vk_create_pipeline2(device, pipeline, name, topk_select_len, topk_select_data, "main", 2,
+                sizeof(vk_op_topk_radix_push_constants), {1, 1, 1}, {size, sg, stage}, 1, true, true, sg);
+        };
+        uint32_t size = 0;
+        for (uint32_t i = 0; i < 3 && (256u << i) <= limit; ++i) {
+            size = 256u << i;
+            create_select(device->pipeline_topk_select[i], "topk_select_" + std::to_string(size), size, TOPK_ROW);
+        }
+        if (size != 0) {
+            for (uint32_t i = 0; i < (size > 256 ? 2u : 1u); ++i) {
+                const uint32_t block = i == 0 ? 256 : size;
+                create_select(device->pipeline_topk_tile[i],  "topk_tile_"  + std::to_string(block), block, TOPK_TILE);
+                create_select(device->pipeline_topk_merge[i], "topk_merge_" + std::to_string(block), block, TOPK_MERGE);
+                ggml_vk_create_pipeline2(device, device->pipeline_topk_qsa_tile[i], "topk_qsa_tile_" + std::to_string(block),
+                    topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 4,
+                    sizeof(vk_op_topk_radix_push_constants), {1, 1, 1}, {block, 1, sg, TOPK_TILE}, 1, true, true, sg);
+            }
+        }
+    }
+
+    // Fallback (no subgroup guarantees or > maxStorageBufferRange) and QSA row path.
     {
         const uint32_t BLOCK_SIZE = 1u << std::min(10u, device->max_workgroup_size_log2);
-        // the bucket scan needs one invocation per radix bucket
+        // The bucket scan needs at least 256 invocations per workgroup.
         if (BLOCK_SIZE >= 256) {
-            if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
-                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0, device->subgroup_size}, 1, true, true, device->subgroup_size);
-                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1, device->subgroup_size}, 1, true, true, device->subgroup_size);
+            if (topk_subgroups && limit >= 256) {
+                const uint32_t sg_block = std::min(BLOCK_SIZE, 1u << (uint32_t) log2f(float(limit)));
+                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 4, sizeof(vk_op_topk_radix_push_constants), {1, 1, 1}, {sg_block, 0, sg, TOPK_ROW}, 1, true, true, sg);
+                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 4, sizeof(vk_op_topk_radix_push_constants), {1, 1, 1}, {sg_block, 1, sg, TOPK_ROW}, 1, true, true, sg);
             } else {
-                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0}, 1, true);
-                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1}, 1, true);
+                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 4, sizeof(vk_op_topk_radix_push_constants), {1, 1, 1}, {BLOCK_SIZE, 0}, 1, true);
+                ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_len, topk_radix_select_f32_data, "main", 4, sizeof(vk_op_topk_radix_push_constants), {1, 1, 1}, {BLOCK_SIZE, 1}, 1, true);
             }
         }
     }
@@ -5540,6 +5584,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->shader_clock = shader_clock_support && shader_clock_features.shaderDeviceClock;
 
         if (device->subgroup_size_control) {
+            device->max_compute_workgroup_subgroups = subgroup_size_control_props.maxComputeWorkgroupSubgroups;
             device->subgroup_min_size = subgroup_size_control_props.minSubgroupSize;
             device->subgroup_max_size = subgroup_size_control_props.maxSubgroupSize;
             device_extensions.push_back("VK_EXT_subgroup_size_control");
@@ -13563,137 +13608,236 @@ void ggml_vk_argsort(ggml_backend_vk_context * ctx, vk_context& subctx, const gg
     }
 }
 
-void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
-    uint32_t ncols = src0->ne[0];
-    uint32_t nrows = ggml_nrows(src0);
-    uint32_t k = dst->ne[0];
+static constexpr uint32_t topk_tile_width     = 8192;
+static constexpr uint32_t topk_max_candidates = 8192; // 64 KiB of key/index pairs per row
+static constexpr uint32_t topk_sparse_ratio   = 32;
+static constexpr uint32_t topk_tall_rows      = 128;
 
-    // tournament path is faster where it fits; use radix-select only past its k limit
-    const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
-        vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
-        GGML_ASSERT(pipeline != nullptr);
-
-        if (ctx->prealloc_x_need_sync) {
-            ggml_vk_sync_buffers(ctx, subctx);
-        }
-
-        vk_op_topk_radix_push_constants pc { ncols, k, nrows, 0, 0, 0 };
-        std::array<uint32_t, 3> elements {
-            pipeline->wg_denoms[0],
-            std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
-            1,
-        };
-        // the non-QSA path only uses bindings 0/1; bind valid buffers for the unused QSA slots
-        vk_subbuffer src0_buf = ggml_vk_tensor_subbuffer(ctx, src0);
-        vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst);
-        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-            { src0_buf, dst_buf, src0_buf, src0_buf, src0_buf }, pc, elements);
-        return;
+static uint32_t ggml_vk_topk_tiles(const vk_device & device, uint32_t ncols, uint32_t nrows, uint32_t k, bool small_tiles) {
+    // A tile writes k pairs. Allow more candidates per row when few rows keep the GPU underfilled.
+    const uint32_t cores = device->shader_core_count ? device->shader_core_count : 32;
+    const uint32_t width = small_tiles ? 1024 : topk_tile_width;
+    const uint32_t max_candidates = (nrows <= 4 && k > 1024 && ncols >= 65536) ? 4 * topk_max_candidates : topk_max_candidates;
+    const uint32_t limit = k == 1 ? std::min(2 * cores, max_candidates) : max_candidates / k;
+    const uint32_t tiles = std::min(CEIL_DIV(ncols, width), limit);
+    if (tiles < 4 || tiles > device->properties.limits.maxComputeWorkGroupCount[0]) {
+        return 1;
     }
 
-    vk_op_topk_push_constants pc { ncols, ncols, ncols, k, nrows, 0, 0 };
+    // Tile multi-row inputs only when rows alone cannot saturate the device and merge overhead stays bounded.
+    const uint32_t max_rows = std::max(cores - 1, ncols > 4 * topk_tile_width ? 32u : 16u);
+    if (nrows > max_rows || (nrows > 4 && k > ncols / topk_sparse_ratio)) {
+        return 1;
+    }
 
+    const uint32_t candidates = tiles * k;
+    if (candidates >= topk_max_candidates / 2 && nrows >= cores - cores / 4 &&
+        (device->shader_core_count || 12 * candidates > ncols)) {
+        return 1;
+    }
+
+    return tiles;
+}
+
+static vk_pipeline ggml_vk_topk_row_pipeline(const vk_device & device, uint32_t ncols, uint32_t nrows, uint32_t k) {
+    // Wider rows need fewer independent rows to fill the smaller workgroups.
+    const bool narrow = ncols <= topk_tile_width / 2;
+    const bool many_rows = nrows >= topk_tall_rows && nrows >= CEIL_DIV(ncols, 256u) && ncols >= topk_tile_width;
+    uint32_t block = 2;
+    if (many_rows && k > ncols / topk_sparse_ratio) {
+        block = 1;
+    } else if (ncols <= 256 || (ncols <= topk_tile_width && nrows >= (narrow ? topk_tall_rows : 64u))) {
+        block = 0;
+    } else if (narrow && nrows >= 16) {
+        block = 1;
+    }
+    while (!device->pipeline_topk_select[block]) {
+        --block;
+    }
+    return device->pipeline_topk_select[block];
+}
+
+// A tournament pass must keep fewer than a full block of columns.
+static uint32_t ggml_vk_topk_min_block_log2(const vk_device & device, uint32_t k) {
+    return std::max((uint32_t) log2f(float(k)) + 1, device->subgroup_size_log2);
+}
+
+static uint32_t ggml_vk_topk_candidates(uint32_t ncols, uint32_t block, uint32_t k) {
+    return ncols / block * k + std::min(k, ncols % block);
+}
+
+// The two halves of the ping-pong buffer have separate storage descriptors.
+static uint64_t ggml_vk_topk_pass_bytes(const vk_device & device, uint32_t count, uint32_t nrows) {
+    const uint64_t bytes = uint64_t(count) * nrows * 2 * sizeof(uint32_t);
+    return ROUNDUP_POW2(bytes, device->properties.limits.minStorageBufferOffsetAlignment);
+}
+
+static vk_pipeline ggml_vk_topk_tournament_pipeline(const vk_device & device, uint32_t ncols, uint32_t nrows, uint32_t k) {
+    const uint32_t min_pipeline = ggml_vk_topk_min_block_log2(device, k);
+    if (min_pipeline >= num_topk_pipelines || !device->pipeline_topk_f32[min_pipeline]) {
+        return nullptr;
+    }
+
+    // Finish in a single pass if possible. Otherwise prefer a smaller block.
+    const uint32_t preferred = std::min(num_topk_pipelines - 1, std::max(num_topk_pipelines - 3, min_pipeline + 1));
+    const uint32_t row_bits = (uint32_t) ceilf(log2f(float(ncols)));
+    uint32_t idx = std::max(min_pipeline, row_bits < num_topk_pipelines ? row_bits : preferred);
+    while (!device->pipeline_topk_f32[idx]) {
+        --idx;
+    }
+    const vk_pipeline & pipeline = device->pipeline_topk_f32[idx];
+    const uint32_t block = pipeline->wg_denoms[0];
+    if (ncols > block) {
+        const auto & limits = device->properties.limits;
+        const uint32_t count = ggml_vk_topk_candidates(ncols, block, k);
+        const uint64_t range = ggml_vk_topk_pass_bytes(device, count, nrows);
+        if (CEIL_DIV(ncols, block) > limits.maxComputeWorkGroupCount[0] || range > limits.maxStorageBufferRange ||
+            range > std::min(device->max_buffer_size, device->max_memory_allocation_size) / 2) {
+            return nullptr;
+        }
+    }
+    return pipeline;
+}
+
+struct vk_topk_plan {
+    enum path { SHORT, SELECT, TOURNAMENT, RADIX, RADIX_64 } kind;
+    vk_pipeline pipeline;
+    vk_pipeline merge;
+    uint32_t groups;
+};
+
+static vk_topk_plan ggml_vk_topk_pick(const vk_device & device, const ggml_tensor * src, uint32_t k) {
+    const auto & limits = device->properties.limits;
+    if (ggml_nbytes(src) > limits.maxStorageBufferRange) {
+        return { vk_topk_plan::RADIX_64, device->shader_64b_indexing ? device->pipeline_topk_radix_f32 : nullptr, nullptr, 1 };
+    }
+
+    const uint32_t ncols = src->ne[0];
+    const uint32_t nrows = ggml_nrows(src);
+    const uint32_t sg = device->subgroup_size;
+    const uint32_t keys_per_lane = k == 1 ? 8 : 4;
+    if (device->pipeline_topk_short && (k == ncols || ncols <= keys_per_lane * sg)) {
+        const uint32_t groups = k == ncols ? CEIL_DIV(ncols * nrows, 128u) : CEIL_DIV(nrows, 128u / sg);
+        return { vk_topk_plan::SHORT, device->pipeline_topk_short, nullptr, std::min(groups, limits.maxComputeWorkGroupCount[0]) };
+    }
+    if (device->pipeline_topk_select[0]) {
+        const bool small_tiles = k <= 32 && nrows <= 4 && ncols > 2 * topk_tile_width;
+        const uint32_t tiles = ggml_vk_topk_tiles(device, ncols, nrows, k, small_tiles);
+        // The shortest tile must contain at least k columns.
+        if (tiles > 1 && ncols / tiles >= k) {
+            const uint32_t large = device->pipeline_topk_tile[1] ? 1 : 0;
+            const vk_pipeline & tile  = device->pipeline_topk_tile[small_tiles ? 0 : large];
+            const vk_pipeline & merge = device->pipeline_topk_merge[tiles * k <= 512 ? 0 : large];
+            return { vk_topk_plan::SELECT, tile, merge, tiles };
+        }
+        return { vk_topk_plan::SELECT, ggml_vk_topk_row_pipeline(device, ncols, nrows, k), nullptr, 1 };
+    }
+    if (vk_pipeline pipeline = ggml_vk_topk_tournament_pipeline(device, ncols, nrows, k)) {
+        return { vk_topk_plan::TOURNAMENT, pipeline, nullptr, 1 };
+    }
+    return { vk_topk_plan::RADIX, device->pipeline_topk_radix_f32, nullptr, 1 };
+}
+
+static void ggml_vk_topk_reserve(ggml_backend_vk_context * ctx, vk_context & subctx, size_t bytes) {
     if (ctx->prealloc_x_need_sync) {
         ggml_vk_sync_buffers(ctx, subctx);
     }
-
-    std::array<uint32_t, 3> elements;
-    elements[1] = std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
-    elements[2] = 1;
-
-    uint32_t num_elements = ncols;
-
-    // Each iteration reduces a workgroup's worth of elements down to the K
-    // largest elements. Repeat until we have the top K elements.
-    // Need to do at least one iteration to write out the results.
-    bool done_one_iter = false;
-    uint32_t dbl_buf_index = 0;
-    size_t dbl_buf_size;
-    while (num_elements > k || !done_one_iter) {
-
-        // Prefer going as small as num_topk_pipelines - 3 for perf reasons.
-        // But if K is larger, then we need a larger workgroup
-        uint32_t max_pipeline = num_topk_pipelines - 1;
-        uint32_t preferred_pipeline = std::max(num_topk_pipelines - 3, (uint32_t)log2f(float(k)) + 2);
-        max_pipeline = std::min(preferred_pipeline, max_pipeline);
-        uint32_t min_pipeline = (uint32_t)log2f(float(k)) + 1;
-        // require full subgroup
-        min_pipeline = std::max(min_pipeline, ctx->device->subgroup_size_log2);
-
-        uint32_t pipeline_idx = (uint32_t)ceilf(log2f(float(num_elements)));
-        pipeline_idx = std::min(pipeline_idx, max_pipeline);
-        pipeline_idx = std::max(pipeline_idx, min_pipeline);
-
-        if (num_elements > (1u << pipeline_idx)) {
-            // If we could finish on this loop iteration (i.e. a single workgroup)
-            // then do so. It's better than the overhead of another pass.
-            for (uint32_t i = pipeline_idx; i < num_topk_pipelines; ++i) {
-                if (num_elements <= (1u << i)) {
-                    pipeline_idx = i;
-                    break;
-                }
-            }
-        }
-
-        vk_pipeline pipeline = ctx->device->pipeline_topk_f32[pipeline_idx];
-        // If the device doesn't support a pipeline this large, use smaller
-        while (!pipeline) {
-            pipeline_idx--;
-            GGML_ASSERT(pipeline_idx >= min_pipeline);
-            pipeline = ctx->device->pipeline_topk_f32[pipeline_idx];
-        }
-
-        vk_op_topk_push_constants pc2 = pc;
-        pc2.ncols_input = num_elements;
-
-        // Number of elements remaining after this pass
-        uint32_t num_dst_elements = (num_elements / pipeline->wg_denoms[0]) * k + std::min(k, num_elements % pipeline->wg_denoms[0]);
-
-        pc2.ncols_output = num_dst_elements;
-
-        if (!done_one_iter) {
-            // Reserve space for ivec2 per element, double buffered
-            // K per workgroup per row
-            dbl_buf_size = num_dst_elements * nrows * 2 * sizeof(int);
-            dbl_buf_size = ROUNDUP_POW2(dbl_buf_size, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
-            const size_t x_sz = dbl_buf_size * 2;
-
-            if (ctx->prealloc_size_x < x_sz) {
-                ctx->prealloc_size_x = x_sz;
-                ggml_vk_preallocate_buffers(ctx, subctx);
-            }
-        }
-
-        vk_subbuffer src_buf;
-        vk_subbuffer dst_buf;
-
-        if (num_elements == ncols) {
-            pc2.first_pass = 1;
-            src_buf = ggml_vk_tensor_subbuffer(ctx, src0);
-        } else {
-            src_buf = { ctx->prealloc_x, dbl_buf_index * dbl_buf_size, dbl_buf_size };
-        }
-        if (num_dst_elements == k) {
-            pc2.last_pass = 1;
-            dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
-        } else {
-            dst_buf = { ctx->prealloc_x, (dbl_buf_index ^ 1) * dbl_buf_size, dbl_buf_size };
-        }
-
-        elements[0] = num_elements;
-
-        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf }, pc2, elements);
-        num_elements = num_dst_elements;
-        dbl_buf_index ^= 1;
-        if (num_elements > k) {
-            ggml_vk_sync_buffers(ctx, subctx);
-        }
-        done_one_iter = true;
+    if (ctx->prealloc_size_x < bytes) {
+        ctx->prealloc_size_x = bytes;
+        ggml_vk_preallocate_buffers(ctx, subctx);
     }
-    ctx->prealloc_x_need_sync = true;
+}
+
+static void ggml_vk_topk_tournament(ggml_backend_vk_context * ctx, vk_context & subctx, vk_pipeline pipeline,
+                                    const vk_subbuffer & src, const vk_subbuffer & dst,
+                                    uint32_t ncols, uint32_t nrows, uint32_t k, uint32_t y) {
+    vk_op_topk_push_constants pc { ncols, ncols, 0, k, nrows, 1, 0 };
+    size_t stride = 0;
+    uint32_t read_half = 0;
+    for (;;) {
+        pc.ncols_output = ggml_vk_topk_candidates(pc.ncols_input, pipeline->wg_denoms[0], k);
+        pc.last_pass = pc.ncols_output == k;
+        if (pc.first_pass && !pc.last_pass) {
+            // Subsequent passes only shrink the candidate set.
+            stride = ggml_vk_topk_pass_bytes(ctx->device, pc.ncols_output, nrows);
+            ggml_vk_topk_reserve(ctx, subctx, 2 * stride);
+        }
+
+        const vk_subbuffer input  = pc.first_pass ? src : vk_subbuffer { ctx->prealloc_x, read_half * stride, stride };
+        const vk_subbuffer output = pc.last_pass  ? dst : vk_subbuffer { ctx->prealloc_x, (read_half ^ 1) * stride, stride };
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { input, output }, pc, { pc.ncols_input, y, 1 });
+        if (pc.last_pass) {
+            break;
+        }
+
+        ggml_vk_sync_buffers(ctx, subctx);
+        read_half ^= 1;
+        pc.first_pass = 0;
+        pc.ncols_input = pc.ncols_output;
+        pipeline = ggml_vk_topk_tournament_pipeline(ctx->device, pc.ncols_input, nrows, k);
+        GGML_ASSERT(pipeline);
+    }
+    if (stride != 0) {
+        ctx->prealloc_x_need_sync = true;
+    }
+}
+
+void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * src0, ggml_tensor * dst) {
+    const uint32_t ncols = src0->ne[0];
+    const uint32_t nrows = ggml_nrows(src0);
+    const uint32_t k = dst->ne[0];
+    const uint32_t y = std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+    vk_topk_plan plan = ggml_vk_topk_pick(ctx->device, src0, k);
+    vk_pipeline & pipeline = plan.pipeline;
+    GGML_ASSERT(pipeline);
+    const vk_subbuffer src_buf = ggml_vk_tensor_subbuffer(ctx, src0);
+    const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
+
+    switch (plan.kind) {
+        case vk_topk_plan::SHORT: {
+            const std::array<uint32_t, 3> pc { ncols, k, nrows };
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf }, pc, { plan.groups, 1, 1 });
+            return;
+        }
+        case vk_topk_plan::SELECT: {
+            const uint32_t tiles = plan.groups;
+            const vk_op_topk_radix_push_constants pc { ncols, k, nrows, ncols / tiles, tiles, 0, 0, 0 };
+            vk_subbuffer output = dst_buf;
+            if (plan.merge) {
+                const size_t bytes = size_t(nrows) * tiles * k * 2 * sizeof(uint32_t);
+                ggml_vk_topk_reserve(ctx, subctx, bytes);
+                output = { ctx->prealloc_x, 0, bytes };
+            }
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, output }, pc, { tiles, y, 1 });
+            if (!plan.merge) {
+                return;
+            }
+
+            ggml_vk_sync_buffers(ctx, subctx);
+            ggml_pipeline_request_descriptor_sets(ctx, plan.merge, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, plan.merge, { output, dst_buf }, pc, { 1, y, 1 });
+            ctx->prealloc_x_need_sync = true;
+            return;
+        }
+        case vk_topk_plan::RADIX:
+        case vk_topk_plan::RADIX_64: {
+            if (plan.kind == vk_topk_plan::RADIX_64) {
+                pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+            }
+            const vk_op_topk_radix_push_constants pc { ncols, k, nrows, ncols, 1, 0, 0, 0 };
+            // The last two descriptors are unused outside QSA.
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf, src_buf, src_buf },
+                                      pc, { 1, y, 1 });
+            return;
+        }
+        case vk_topk_plan::TOURNAMENT:
+            ggml_vk_topk_tournament(ctx, subctx, pipeline, src_buf, dst_buf, ncols, nrows, k, y);
+            return;
+    }
 }
 
 void ggml_vk_topk_qsa(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_cgraph * cgraph, int node_idx) {
@@ -13716,33 +13860,46 @@ void ggml_vk_topk_qsa(ggml_backend_vk_context * ctx, vk_context& subctx, const g
     const uint32_t n_kv     = cell_blk->ne[0];
     const uint32_t width    = top_k->ne[0];
     const uint32_t nrows    = n_tps * n_stream;
+    const uint32_t y        = std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+
+    const vk_subbuffer scores_buf   = ggml_vk_tensor_subbuffer(ctx, scores);
+    const vk_subbuffer dst_buf      = ggml_vk_tensor_subbuffer(ctx, top_k);
+    const vk_subbuffer cell_blk_buf = ggml_vk_tensor_subbuffer(ctx, cell_blk);
+    const vk_subbuffer mask_buf     = ggml_vk_tensor_subbuffer(ctx, mask);
+
+    const bool need_64b = std::max(ggml_nbytes(scores), ggml_nbytes(mask)) > ctx->device->properties.limits.maxStorageBufferRange;
+    const uint32_t tiles = !need_64b && ctx->device->pipeline_topk_qsa_tile[0]
+        ? ggml_vk_topk_tiles(ctx->device, n_kv, nrows, width, false)
+        : 1;
+
+    if (tiles > 1 && n_kv / tiles >= width) {
+        const uint32_t large = ctx->device->pipeline_topk_qsa_tile[1] ? 1 : 0;
+        vk_pipeline tile  = ctx->device->pipeline_topk_qsa_tile[large];
+        vk_pipeline merge = ctx->device->pipeline_topk_merge[tiles * width <= 512 ? 0 : (ctx->device->pipeline_topk_merge[1] ? 1 : 0)];
+        const size_t bytes = size_t(nrows) * tiles * width * 2 * sizeof(uint32_t);
+        ggml_vk_topk_reserve(ctx, subctx, bytes);
+        vk_subbuffer scratch_buf { ctx->prealloc_x, 0, bytes };
+
+        const vk_op_topk_radix_push_constants pc { n_kv, width, nrows, n_kv / tiles, tiles, n_tps, n_blocks, n_stream };
+        ggml_pipeline_request_descriptor_sets(ctx, tile, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, tile, { scores_buf, scratch_buf, cell_blk_buf, mask_buf }, pc, { tiles, y, 1 });
+
+        ggml_vk_sync_buffers(ctx, subctx);
+        ggml_pipeline_request_descriptor_sets(ctx, merge, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, merge, { scratch_buf, dst_buf }, pc, { 1, y, 1 });
+        ctx->prealloc_x_need_sync = true;
+        return;
+    }
 
     vk_pipeline pipeline = ctx->device->pipeline_topk_radix_qsa;
     GGML_ASSERT(pipeline != nullptr);
-
-    // scratch holds the gathered+masked input, materialized once and reused across passes
-    const size_t scratch_size = size_t{ n_kv } * nrows * sizeof(float);
-    if (ctx->prealloc_size_x < scratch_size) {
-        ctx->prealloc_size_x = scratch_size;
-        ggml_vk_preallocate_buffers(ctx, subctx);
-    }
-    if (ctx->prealloc_x_need_sync) {
-        ggml_vk_sync_buffers(ctx, subctx);
+    if (need_64b) {
+        pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
     }
 
-    vk_op_topk_radix_push_constants pc { n_kv, width, nrows, n_tps, n_blocks, n_stream };
-    std::array<uint32_t, 3> elements {
-        pipeline->wg_denoms[0],
-        std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[1]),
-        1,
-    };
-    vk_subbuffer scratch_buf { ctx->prealloc_x, 0, ctx->prealloc_x->size };
+    const vk_op_topk_radix_push_constants pc { n_kv, width, nrows, n_kv, 1, n_tps, n_blocks, n_stream };
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-        { ggml_vk_tensor_subbuffer(ctx, scores), ggml_vk_tensor_subbuffer(ctx, top_k),
-          ggml_vk_tensor_subbuffer(ctx, cell_blk), ggml_vk_tensor_subbuffer(ctx, mask),
-          scratch_buf }, pc, elements);
-    ctx->prealloc_x_need_sync = true;
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { scores_buf, dst_buf, cell_blk_buf, mask_buf }, pc, { 1, y, 1 });
 }
 
 void ggml_vk_sum(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, ggml_tensor * dst) {
@@ -16309,16 +16466,13 @@ bool ggml_vk_can_fuse_topk_qsa(ggml_backend_vk_context * ctx, const struct ggml_
         ggml_nelements(mask) != n_kv * n_tps * n_stream ||
         expanded->ne[0] != n_kv || expanded->ne[1] != n_tps || expanded->ne[2] != n_stream ||
         top_k->ne[1] != n_tps || top_k->ne[2] != n_stream || top_k->ne[3] != 1 ||
-        n_blocks <= 0 || n_kv <= 0 || width <= 0 || width > n_kv) {
+        n_blocks <= 0 || n_kv <= 0 || width <= 0 || width > n_kv ||
+        ggml_nelements(scores) > INT32_MAX || ggml_nelements(expanded) > INT32_MAX) {
         return false;
     }
 
-    // only worth it in the radix regime; small k uses the faster tournament unfused
-    const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(width)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline < num_topk_pipelines && ctx->device->pipeline_topk_f32[k_min_pipeline]) {
-        return false;
-    }
-    return true;
+    // Fuse when the tournament cannot reduce a block to the requested width.
+    return !ggml_vk_topk_supports_block(ctx->device, ggml_vk_topk_min_block_log2(ctx->device, width));
 }
 
 bool ggml_vk_can_fuse_rope_set_rows(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
@@ -18218,16 +18372,19 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
             }
         case GGML_OP_TOP_K:
             {
-                if (!ggml_is_contiguous(op) || !ggml_is_contiguous(op->src[0])) {
+                const ggml_tensor * src = op->src[0];
+                if (src->type != GGML_TYPE_F32 || op->type != GGML_TYPE_I32 ||
+                    !ggml_is_contiguous(op) || !ggml_is_contiguous(src) ||
+                    op->ne[0] <= 0 || op->ne[0] > src->ne[0] ||
+                    ggml_nelements(src) > INT32_MAX || ggml_nrows(src) != ggml_nrows(op)) {
                     return false;
                 }
-                // large k falls back to radix-select
-                const uint32_t min_pipeline =
-                    std::max((uint32_t) log2f(float(op->ne[0])) + 1, device->subgroup_size_log2);
-                if (min_pipeline < num_topk_pipelines && device->pipeline_topk_f32[min_pipeline]) {
-                    return true;
+                for (const ggml_tensor * t : { src, op }) {
+                    if (t->view_offs % device->properties.limits.minStorageBufferOffsetAlignment != 0) {
+                        return false;
+                    }
                 }
-                return device->pipeline_topk_radix_f32 != nullptr;
+                return ggml_vk_topk_pick(device, src, op->ne[0]).pipeline != nullptr;
             }
         case GGML_OP_UPSCALE:
             if (op->op_params[0] & GGML_SCALE_FLAG_ANTIALIAS) {
